@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build locally; never installs mods or changes a Minecraft instance.
+set -eu
+cd "$(dirname "$0")/.."
+die() { echo "$*" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || die 'Native Metal build requires macOS.'
+[ "$(uname -m)" = arm64 ] || die 'Run in a native Apple Silicon terminal, not Rosetta.'
+major=$(sw_vers -productVersion | cut -d. -f1)
+case "$major" in ''|*[!0-9]*) die 'Cannot determine the macOS version.' ;; esac
+[ "$major" -ge 15 ] || die 'This fork requires macOS 15 or newer; 15.8.1 is an experimental target.' 
+command -v python3 >/dev/null || die 'Python 3 is required to package the mod.'
+xcrun --find clang >/dev/null 2>&1 || die 'Install Xcode Command Line Tools with xcode-select --install.'
+sdk_version=$(xcrun --sdk macosx --show-sdk-version) || die 'Cannot find a macOS SDK.'
+sdk_major=$(printf '%s' "$sdk_version" | cut -d. -f1)
+case "$sdk_major" in ''|*[!0-9]*) die 'Cannot determine the SDK version.' ;; esac
+[ "$sdk_major" -ge 15 ] || die 'Update Xcode Command Line Tools: a macOS 15 or newer SDK is required.'
+echo "Experimental macOS 15 target; host $(sw_vers -productVersion), SDK $sdk_version"
+./tools/check-metal-mac
+if [ -z "${JAVA_HOME:-}" ]; then
+    JAVA_HOME=$(/usr/libexec/java_home -v 25 2>/dev/null) || die 'Install an ARM64 JDK 25 first.'
+    export JAVA_HOME
+fi
+export PATH="$JAVA_HOME/bin:$PATH"
+java -XshowSettings:properties -version 2>&1 | grep -Eq 'os.arch = (aarch64|arm64)' || die 'JAVA_HOME must point to an ARM64 JDK.'
+java -XshowSettings:properties -version 2>&1 | grep -Eq 'java.specification.version = 25$' || die 'Use JDK 25 for this pinned build.'
+./tools/test-m3
+python3 tools/test-compare-frames.py
+./tools/release
+python3 - <<'PY'
+import zipfile,json,pathlib
+p=pathlib.Path('dist/mcopt-0.3.0-alpha.2-m3lab.5.jar')
+with zipfile.ZipFile(p) as z:
+    assert z.testzip() is None
+    assert 'natives/libmcmetal.dylib' in z.namelist(), 'Missing native Metal library'
+    assert 'mcopt/metal/own/OwnArenaGrowth.class' in z.namelist()
+    assert 'mcopt/profiles/m3-memory.properties' in z.namelist()
+    assert 'mcopt/profiles/m3-balanced.properties' in z.namelist()
+    assert 'mcopt/metal/own/OwnIntTable.class' in z.namelist()
+    assert json.loads(z.read('fabric.mod.json'))['version'].endswith('-m3lab.5')
+print('Package verified:',p)
+PY

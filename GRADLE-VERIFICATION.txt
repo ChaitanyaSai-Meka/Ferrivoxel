@@ -1,0 +1,53 @@
+Gradle 9.6.0 / JDK 25, isolated Java-plugin fixture with real test sources and production classes.
+
+Welcome to Gradle 9.6.0!
+
+Here are the highlights of this release:
+ - Improved Configuration Cache hit rates
+ - Additional CLI rendering options
+ - Important project hierarchy lookup deprecations
+
+For more details see https://docs.gradle.org/9.6.0/release-notes.html
+
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.6.0/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :compileJava NO-SOURCE
+> Task :processResources NO-SOURCE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava
+> Task :processTestResources NO-SOURCE
+> Task :testClasses
+
+> Task :m3ArenaCheck
+PASS: 1835121 allocator/policy checks (deterministic seed)
+
+> Task :m3FrameLogOffCheck
+mcopt-framelog: on (framelog.csv at exit), first 1024 frames retained
+PASS: frame logging encoder buffers present=false
+
+> Task :m3FrameLogOnCheck
+mcopt-framelog: on (framelog.csv at exit), first 1024 frames retained
+PASS: frame logging encoder buffers present=true
+
+> Task :m3PlatformCheck
+PASS: macOS 15.8.1 accepted; older macOS, non-Mac and Intel Java rejected
+
+> Task :m3PositionOffCheck
+mcopt-own mesh exactPos: table full (4096), 1 coordinates rounded to the grid
+RESULT 7868076667309938693 4096
+
+> Task :m3PositionOnCheck
+mcopt-own mesh exactPos: table full (4096), 1 coordinates rounded to the grid
+RESULT 7868076667309938693 4096
+
+> Task :m3PrimitiveCheck
+PASS: primitive table collisions, full-table termination, concurrency, raw keys, stable ordering and reuse
+
+> Task :m3Verify
+> Task :test
+
+BUILD SUCCESSFUL in 37s
+9 actionable tasks: 9 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.6.0/userguide/configuration_cache_enabling.html
+
+NEGATIVE CHECK: intentionally wrong expected digest -> AssertionError -> Gradle exit 1 (expected).

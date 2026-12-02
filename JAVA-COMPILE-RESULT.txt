@@ -1,0 +1,6 @@
+Revision 3: 230 production Java source files; exit 0.
+--release 25 --add-modules jdk.incubator.vector -proc:none
+Note: Some input files use or override a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+
+Platform-policy and build OS-gate tests passed for 15.8.1. Native checks pending macOS execution.

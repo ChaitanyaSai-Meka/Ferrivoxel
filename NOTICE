@@ -1,0 +1,20 @@
+mcopt
+Copyright 2026 Noah Dunnagan
+
+mcopt, a Minecraft mod, was created by Noah Dunnagan. If you use or redistribute this code, keep this NOTICE with it
+and credit mcopt (https://github.com/noahdunnagan/mcopt).
+
+mcopt is licensed under the Apache License, Version 2.0 (LICENSE).
+
+M3 Metal Lab modifications, 2026-11-16: configurable terrain arena growth,
+experimental m3-memory profile, allocator tests and local benchmark tooling.
+This is an unofficial experimental fork, not an upstream mcopt release.
+
+Revision 2: primitive position lookup and visible-list ordering, conditional encoder-log allocation,
+bounded diagnostic capture configuration, frame comparison tooling and validation tests.
+
+Revision 3, 2026-11-17: experimental macOS 15 deployment policy, build availability checks,
+local Metal probe, platform-policy tests and updated install guidance.
+
+Revision 4, 2026-11-17: Gradle lifecycle integration for standalone correctness tests,
+coordinate parity assertion and test-discovery configuration correction.

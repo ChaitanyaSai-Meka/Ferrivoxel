@@ -1,0 +1,47 @@
+// M3 Lab: standalone main-method tests are not JUnit/TestNG tests.
+// Execute them explicitly and propagate nonzero exits to test/check/build.
+def checks = []
+def registerMainCheck = { String taskName, String entry, Map props = [:], List arguments = [] ->
+    def runDir = layout.buildDirectory.dir("m3-verification/${taskName}")
+    def task = tasks.register(taskName, JavaExec) {
+        group = 'verification'
+        dependsOn tasks.named('testClasses')
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = entry
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(25) }
+        systemProperties props
+        args arguments
+        workingDir runDir
+        doFirst { runDir.get().asFile.mkdirs() }
+        // JavaExec fails on any uncaught assertion or other nonzero exit by default.
+    }
+    checks.add(task)
+}
+registerMainCheck('m3ArenaCheck', 'mcopt.metal.own.OwnArenaGrowthTest')
+registerMainCheck('m3PrimitiveCheck', 'mcopt.metal.own.OwnPrimitivesTest')
+registerMainCheck('m3PlatformCheck', 'mcopt.metal.PlatformRequirementsTest')
+[false, true].each { enabled ->
+    def suffix = enabled ? 'On' : 'Off'
+    registerMainCheck("m3Position${suffix}Check", 'mcopt.metal.own.OwnPositionParity', [
+        'mcopt.own.mesh.exactPos': 'true',
+        'mcopt.own.compact': 'true',
+        'mcopt.m3.primitivePositions': enabled.toString()
+    ], ['7868076667309938693', '4096'])
+    registerMainCheck("m3FrameLog${suffix}Check", 'mcopt.metal.FrameLogAllocationTest', [
+        'mcopt.own.int.frameLog': 'true',
+        'mcopt.m3.frameLogMaxFrames': '1024',
+        'mcopt.own.int.encLog': enabled.toString()
+    ], [enabled.toString()])
+}
+def verify = tasks.register('m3Verify') {
+    group = 'verification'
+    description = 'Runs all standalone M3 correctness checks in separate JVMs.'
+    dependsOn checks
+}
+tasks.named('test', Test) {
+    dependsOn verify
+    // Intentional: src/test contains executable assertion harnesses, not framework tests.
+    // The required m3Verify dependency above remains failure-enforcing.
+    failOnNoDiscoveredTests = false
+}
+tasks.named('check') { dependsOn verify }

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+[ "$(uname -s)" = Darwin ] || { echo 'Metal probe requires macOS.' >&2; exit 1; }
+mkdir -p build/m3-probe
+xcrun --sdk macosx clang -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -Wall -Werror=unguarded-availability -Werror=unguarded-availability-new \
+  -framework Foundation -framework Metal tools/metal-probe.m -o build/m3-probe/metal-probe
+./build/m3-probe/metal-probe

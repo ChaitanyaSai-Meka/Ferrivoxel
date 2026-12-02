@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p build/m3-tests
+javac -d build/m3-tests metal/src/main/java/mcopt/metal/own/OwnAlloc.java metal/src/main/java/mcopt/metal/own/OwnArenaGrowth.java metal/src/test/java/mcopt/metal/own/OwnArenaGrowthTest.java metal/src/main/java/mcopt/metal/own/OwnIntTable.java metal/src/main/java/mcopt/metal/own/OwnOrder.java metal/src/test/java/mcopt/metal/own/OwnPrimitivesTest.java
+java -cp build/m3-tests mcopt.metal.own.OwnArenaGrowthTest
+java -cp build/m3-tests mcopt.metal.own.OwnPrimitivesTest
+javac -d build/m3-tests metal/src/main/java/mcopt/metal/PlatformRequirements.java metal/src/test/java/mcopt/metal/PlatformRequirementsTest.java
+java -cp build/m3-tests mcopt.metal.PlatformRequirementsTest
