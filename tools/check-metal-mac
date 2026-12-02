@@ -6,4 +6,12 @@ mkdir -p build/m3-probe
 xcrun --sdk macosx clang -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
   -Wall -Werror=unguarded-availability -Werror=unguarded-availability-new \
   -framework Foundation -framework Metal tools/metal-probe.m -o build/m3-probe/metal-probe
-./build/m3-probe/metal-probe
+shader=metal/src/main/resources/mcopt/own/terrain.metal
+# Strip comments and blank lines before comparing the disabled shader to 7b0e291.
+: > build/m3-probe/metal_stdlib
+expected=5b3367ed89592fb91ff2b607d22286a85bbec6e5baa892298c31c5621031173b
+xcrun --sdk macosx clang -E -P -x c -I build/m3-probe "$shader" > build/m3-probe/terrain-disabled.metal
+actual=$(sed '/^[[:space:]]*$/d' build/m3-probe/terrain-disabled.metal | shasum -a 256 | cut -d ' ' -f 1)
+[ "$actual" = "$expected" ] || { echo 'Disabled terrain MSL differs from baseline.' >&2; exit 1; }
+echo 'PASS: disabled terrain MSL matches baseline'
+./build/m3-probe/metal-probe "$shader"

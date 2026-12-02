@@ -1549,6 +1549,9 @@ constant bool F_ORACLE = is_function_constant_defined(F_ORACLE_SET) && F_ORACLE_
 
 struct VOut {
 	float4 pos [[position]];
+#ifdef OWN_NATIVE_SHADER
+	float4 relativePosAndSky [[function_constant(F_VARY)]];
+#endif
 	float sphericalVertexDistance [[function_constant(F_VARY)]];
 	float cylindricalVertexDistance [[function_constant(F_RICH)]];
 	float4 vertexColor [[function_constant(F_FLOATCOLOR)]];
@@ -1677,6 +1680,9 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 #endif
 	) {
 	VOut o;
+#ifdef OWN_NATIVE_SHADER
+	if (F_VARY) o.relativePosAndSky = float4(0.0);
+#endif
 	uint quadStart, meta, base;
 #ifdef OWN_TPROBE
 	uint tOff = 0;
@@ -1860,6 +1866,9 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	else o.pos = (proj.ProjMat * t.ModelViewMat) * float4(pos, 1.0);
 	o.pos.y = -o.pos.y;  // the backend's row order (SPIRV-Cross flip_vert_y)
 	if (F_POSONLY) return o;
+#ifdef OWN_NATIVE_SHADER
+	o.relativePosAndSky = float4(pos, saturate(float(v.uv2.y) / 240.0));
+#endif
 #ifdef OWN_TPROBE
 	// (-Dmcopt.own.tprobe, measurement only, translucent draw only: 1 position-only work, 4 constant colour / no lightmap / no fog
 	// distance (uv kept), 5 no rich varyings computed)
@@ -2205,7 +2214,25 @@ static float linear_fog_value(float vertexDistance, float fogStart, float fogEnd
 constant bool CUTOUT [[function_constant(0)]];
 constant float CUTOUT_LIMIT [[function_constant(5)]];  // vanilla's ALPHA_CUTOUT: 0.5 cutout, 0.1 translucent
 
+#ifdef OWN_NATIVE_SHADER
+struct OwnLighting {
+	float4 sunAndDay;
+	float4 weatherTimeSkyAir;
+	float4 cameraWorld;
+};
+
+static float3 ownFilmic(float3 color) {
+	// White-normalized shoulder with a small mix so vanilla's dark lightmap values survive.
+	float3 shoulder = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
+	float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+	return saturate(mix(color, shoulder / 0.8038, 0.14) + (color - luma) * 0.045);
+}
+#endif
+
 fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]], constant Terrain &t [[buffer(23)]], constant Fog &fog [[buffer(24)]],
+#ifdef OWN_NATIVE_SHADER
+	constant OwnLighting &lighting [[buffer(20)]],
+#endif
 	texture2d<float> atlas [[texture(16)]], sampler atlasSampler [[sampler(14)]]) {
 #ifdef OWN_TPROBE
 	// (probes 1 and 3: the translucent fragment stage returns a constant, blending kept; translucent = cutout at limit 0.1)
@@ -2221,6 +2248,11 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		* getColor(in);
 	// F_LEAN: the chunk visibility is 1 (mix(x, y, 1) is y), the render-distance fog value 0 (max(e, 0) is e for e >= 0)
 	if (F_RICH) color = mix(fog.FogColor * float4(1, 1, 1, color.a), color, in.chunkVisibility);
+#ifdef OWN_NATIVE_SHADER
+	// Derivatives precede alpha discard so cutout edges have a complete fragment quad.
+	float3 relative = in.relativePosAndSky.xyz;
+	float3 face = cross(dfdx(relative), dfdy(relative));
+#endif
 	if (CUTOUT && color.a < CUTOUT_LIMIT) discard_fragment();
 	float fogValue;
 	if (F_FVT && in.fogIn != 0) {
@@ -2229,7 +2261,47 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		fogValue = F_FV ? in.sphericalVertexDistance : linear_fog_value(in.sphericalVertexDistance, fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd);
 		if (F_RICH && !F_FV) fogValue = max(fogValue, linear_fog_value(in.cylindricalVertexDistance, fog.FogRenderDistanceStart, fog.FogRenderDistanceEnd));
 	}
+#ifdef OWN_NATIVE_SHADER
+	float3 view = -relative * rsqrt(max(dot(relative, relative), 1e-6));
+	float3 normal = face * rsqrt(max(dot(face, face), 1e-20));
+	normal *= dot(normal, view) < 0.0 ? -1.0 : 1.0;
+	float day = lighting.sunAndDay.w;
+	float rain = lighting.weatherTimeSkyAir.x;
+	float sky = smoothstep(0.25, 0.9, in.relativePosAndSky.w) * lighting.weatherTimeSkyAir.z;
+	float clearLight = 1.0 - rain * 0.75;
+	float3 sun = lighting.sunAndDay.xyz;
+	float3 lightDir = sun.y >= 0.0 ? sun : -sun;
+	float direct = saturate(dot(normal, lightDir)) * clearLight;
+	float hemisphere = saturate(normal.y * 0.5 + 0.5);
+	float3 fill = mix(float3(0.055, 0.010, -0.025), float3(-0.025, 0.025, 0.072), hemisphere);
+	float3 directTint = mix(float3(0.015, 0.035, 0.080), float3(0.18, 0.12, 0.04), day);
+	float visible = F_RICH ? in.chunkVisibility : 1.0;
+	color.rgb *= 1.0 + (fill + direct * directTint - 0.045) * sky * visible;
+
+	if (CUTOUT && CUTOUT_LIMIT < 0.2 && normal.y > 0.65) {
+		// Horizontal translucent surfaces, including water. Keep material alpha and the sorted draw order.
+		float2 worldXZ = relative.xz + fmod(lighting.cameraWorld.xz, 64.0);
+		float phase = lighting.weatherTimeSkyAir.y * (M_PI_F / 64.0);
+		float2 waves = sin(worldXZ * (M_PI_F / 32.0) * float2(13.0, 19.0) + float2(39.0, -55.0) * phase);
+		float3 ripple = normalize(normal + float3(waves.x, 0.0, waves.y) * 0.075);
+		float edge = 1.0 - saturate(dot(ripple, view));
+		float fresnel = edge * edge * edge;
+		float spec = powr(saturate(dot(reflect(-lightDir, ripple), view)), 32.0) * day * clearLight;
+		float reflection = sky * visible;
+		color.rgb += (float3(0.10, 0.20, 0.30) * fresnel + float3(0.30, 0.22, 0.12) * spec) * reflection;
+	}
+
+	float fogMix = fogValue * fog.FogColor.a;
+	float horizon = 1.0 - smoothstep(0.0, 0.65, abs(view.y));
+	float twilight = (1.0 - smoothstep(0.0, 0.55, abs(sun.y))) * (1.0 - rain);
+	float3 fogTint = mix(float3(0.87, 0.97, 1.12), float3(1.22, 1.02, 0.83), twilight);
+	float3 fogColor = mix(fog.FogColor.rgb, fog.FogColor.rgb * fogTint,
+		horizon * fogValue * lighting.weatherTimeSkyAir.w * 0.55);
+	float3 composed = mix(color.rgb, fogColor, fogMix);
+	return float4(mix(composed, ownFilmic(composed), visible * (1.0 - fogMix) * mix(0.22, 1.0, sky)), color.a);
+#else
 	return float4(mix(color.rgb, fog.FogColor.rgb, fogValue * fog.FogColor.a), color.a);
+#endif
 }
 
 // The per-quad path's lists drawn by mesh shading (-Dmcopt.own.frag.qmesh, with -Dmcopt.own.quads): a threadgroup per 32 listed quads

@@ -213,7 +213,9 @@ public final class OwnTerrain {
 	/** Bytes of one quad in the arena. */
 	static final int ARENA_QUAD = COMPACT ? 64 : QUAD_BYTES;
 	private static final int CULL_FRAME_BYTES = 144, BUCKETS = 7;
-	static final int DRAW_FRAME_BYTES = 80;
+	static final boolean NATIVE_SHADER = Boolean.getBoolean("mcopt.own.shader");
+	private static final int LIGHTING_OFFSET = 80;
+	static final int DRAW_FRAME_BYTES = NATIVE_SHADER ? LIGHTING_OFFSET + 48 : LIGHTING_OFFSET;
 
 	private static @Nullable OwnTerrain instance;
 	private static boolean failed;
@@ -462,7 +464,7 @@ public final class OwnTerrain {
 		this.encoder = encoder;
 		this.ctx = MetalBridge.ctx(encoder);
 		this.enc = MetalBridge.enc(encoder);
-		this.own = OwnNative.create(this.ctx, (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
+		this.own = OwnNative.create(this.ctx, (NATIVE_SHADER ? "#define OWN_NATIVE_SHADER 1\n" : "") + (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
 		// -Dmcopt.own.hizTile=true: the per-quad path's pyramid in one tiled pass for its first five levels (padded to 32 texels)
 		applyNativeFlags();
 		// -Dmcopt.own.gputime=true: GPU timestamps of our compute encoders (cull, list build, pyramid + test), logged per 500 frames
@@ -2060,6 +2062,27 @@ public final class OwnTerrain {
 	 * Vanilla's opaque terrain group (solid, cutout) for this frame, into the level's open render pass. False when nothing
 	 * could be drawn (no render encoder open): the caller then lets vanilla draw.
 	 */
+	/** Three float4s shared with OwnLighting in terrain.metal. Use the sky renderer's extracted angles. */
+	private static void writeLighting(long address, CameraRenderState camera) {
+		var level = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState;
+		var sky = level.skyRenderState;
+		boolean overworldSky = sky.skybox == net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD;
+		float sunX = (float) -Math.sin(sky.sunAngle);
+		float sunY = (float) Math.cos(sky.sunAngle);
+		float day = Math.clamp((sunY + 0.12f) / 0.32f, 0.0f, 1.0f);
+		MemoryUtil.memPutFloat(address, sunX);
+		MemoryUtil.memPutFloat(address + 4, sunY);
+		MemoryUtil.memPutFloat(address + 12, day);
+		MemoryUtil.memPutFloat(address + 16, Math.clamp(1.0f - sky.rainBrightness, 0.0f, 1.0f));
+		// Wrap on an integer multiple of the shader's wave period.
+		MemoryUtil.memPutFloat(address + 20, (Math.floorMod(level.gameTime, 2560) + level.worldPartialTicks) / 20.0f);
+		MemoryUtil.memPutFloat(address + 24, overworldSky ? 1.0f : 0.0f);
+		MemoryUtil.memPutFloat(address + 28, overworldSky && camera.fogType == net.minecraft.world.level.material.FogType.NONE ? 1.0f : 0.0f);
+		MemoryUtil.memPutFloat(address + 32, (float) camera.pos.x);
+		MemoryUtil.memPutFloat(address + 36, (float) camera.pos.y);
+		MemoryUtil.memPutFloat(address + 40, (float) camera.pos.z);
+	}
+
 	public boolean drawOpaque(CameraRenderState camera, int renderDistance, long fadeMs, GpuSampler sampler, GpuTextureView atlas,
 		List<SectionRenderDispatcher.RenderSection> visible) {
 		if (!MetalBridge.inRenderPass(this.encoder)) return false;
@@ -2202,6 +2225,7 @@ public final class OwnTerrain {
 			GpuTextureView light = Minecraft.getInstance().gameRenderer.lightmap();
 			GpuSampler lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 			long d = stack.ncalloc(16, 1, DRAW_FRAME_BYTES);
+			if (NATIVE_SHADER) writeLighting(d + LIGHTING_OFFSET, camera);
 			MemoryUtil.memPutInt(d + 4, fc != null ? nowMs : (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {
@@ -2847,6 +2871,7 @@ public final class OwnTerrain {
 			GpuTextureView light = Minecraft.getInstance().gameRenderer.lightmap();
 			GpuSampler lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 			long d = stack.ncalloc(16, 1, DRAW_FRAME_BYTES);
+			if (NATIVE_SHADER) writeLighting(d + LIGHTING_OFFSET, camera);
 			MemoryUtil.memPutInt(d + 4, (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {

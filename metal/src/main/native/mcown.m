@@ -878,6 +878,20 @@ drawCall:
 	return 1;
 }
 
+// The lit entry point binds the optional suffix and uses the same geometry and culling path.
+int mco_draw_lit(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, id<MTLBuffer> arena, id<MTLBuffer> sections, id<MTLBuffer> recs,
+	id<MTLBuffer> lists, id<MTLBuffer> args, int64_t argsOffset, const int64_t *u, id<MTLTexture> atlas, id<MTLSamplerState> atlasSampler, id<MTLTexture> light,
+	id<MTLSamplerState> lightSampler, id<MTLBuffer> indices, char *err, int errCap) {
+	enum { DrawFrameBytes = 80, LightingBytes = 48 };
+	if (frameLength != DrawFrameBytes + LightingBytes) {
+		snprintf(err, errCap, "unexpected native terrain draw frame size: %d", frameLength);
+		return -1;
+	}
+	[enc->render setFragmentBytes:(const char *) frame + DrawFrameBytes length:LightingBytes atIndex:20];
+	return mco_draw(w, enc, cutout, frame, DrawFrameBytes, arena, sections, recs, lists, args, argsOffset, u,
+		atlas, atlasSampler, light, lightSampler, indices, err, errCap);
+}
+
 // Phase B of the occlusion, in the level pass after phase A's draws: the pass is split once (mc_render_suspend), the depth
 // pyramid built from its depth, every unit phase A's cull tested (args' T list) checked against it, the newly visible
 // appended to lists B, and the pass reopened (mc_render_resume): the caller binds the pass's state again (MetalBridge.restorePass).
