@@ -28,7 +28,7 @@ python3 tools/test-compare-frames.py
 ./tools/release
 python3 - <<'PY'
 import zipfile,json,pathlib
-p=pathlib.Path('dist/mcopt-0.3.0-alpha.2-m3lab.5.jar')
+p=pathlib.Path('dist/cinderframe-0.3.0-alpha.2-cinderframe.1.jar')
 with zipfile.ZipFile(p) as z:
     assert z.testzip() is None
     assert 'natives/libmcmetal.dylib' in z.namelist(), 'Missing native Metal library'
@@ -36,6 +36,6 @@ with zipfile.ZipFile(p) as z:
     assert 'mcopt/profiles/m3-memory.properties' in z.namelist()
     assert 'mcopt/profiles/m3-balanced.properties' in z.namelist()
     assert 'mcopt/metal/own/OwnIntTable.class' in z.namelist()
-    assert json.loads(z.read('fabric.mod.json'))['version'].endswith('-m3lab.5')
+    assert json.loads(z.read('fabric.mod.json'))['version'].endswith('-cinderframe.1')
 print('Package verified:',p)
 PY

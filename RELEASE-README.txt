@@ -1,4 +1,4 @@
-M3 Metal Lab experimental fork — @VERSION@
+Cinderframe (based on mcopt) — @VERSION@
 
 Read START-HERE.md from the source package before installing.
 Unbenchmarked on M3; not an upstream release.
