@@ -20,4 +20,4 @@ Revision 4, 2026-11-17: Gradle lifecycle integration for standalone correctness 
 coordinate parity assertion and test-discovery configuration correction.
 
 Revision 5 skips large free ranges during terrain buffer growth.
-Cinderframe continues M3 Metal Lab under a new public name.
+Ferrivoxel continues M3 Metal Lab under a new public name.

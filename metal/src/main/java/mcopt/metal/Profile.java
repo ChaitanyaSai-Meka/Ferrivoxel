@@ -13,13 +13,13 @@ import java.util.TreeMap;
 /**
  * Flag profiles: one place that turns on a set of -Dmcopt.* switches without editing the launcher's JVM arguments.
  * <ul>
- * <li>{@code -Dmcopt.profile=NAME}, or {@code profile=NAME} in {@code <game dir>/config/mcopt.properties}, applies
+ * <li>{@code -Dmcopt.profile=NAME}, or {@code profile=NAME} in {@code <game dir>/config/ferrivoxel.properties}, applies
  * the jar's {@code /mcopt/profiles/NAME.properties} (e.g. {@code recommended}: the measured, accepted wins).</li>
- * <li>Any {@code mcopt.*} key in config/mcopt.properties is applied too, and wins over the profile's value.</li>
+ * <li>Any {@code mcopt.*} key in config/ferrivoxel.properties is applied too, and wins over the profile's value.</li>
  * <li>A flag given on the command line wins over both: a key is only set when System.getProperty(key) is still null.</li>
  * </ul>
  * With no profile named anywhere, {@code indie} applies (our own renderer); {@code profile=none} applies no profile,
- * exactly the old no-profile behaviour (vanilla's renderer). If config/mcopt.properties is absent it is written with the effective profile ({@code indie}, or what -Dmcopt.profile names)
+ * exactly the old no-profile behaviour (vanilla's renderer). If config/ferrivoxel.properties is absent it is written with the effective profile ({@code indie}, or what -Dmcopt.profile names)
  * and comment lines on how to turn it off and how to try far terrain. For {@code alpha} on the small tier (GPU under
  * 10 cores, or 8 GB of RAM or less, or either unreadable) the keys in {@link #SMALL_OUT} are left out. It runs first in every mixin config plugin
  * and in the preLaunch entrypoint, before any of our classes read a flag; the first call does the work, later calls
@@ -79,9 +79,24 @@ public final class Profile {
 		return false;
 	}
 
+	private static Path configPath(Path directory) {
+		Path current = directory.resolve("ferrivoxel.properties");
+		Path legacy = directory.resolve("mcopt.properties");
+		if (Files.exists(current) || !Files.isRegularFile(legacy)) return current;
+		try {
+			Files.copy(legacy, current);
+		} catch (java.nio.file.FileAlreadyExistsException e) {
+			return current;
+		} catch (IOException e) {
+			System.out.println("[Ferrivoxel] Could not migrate settings; reading " + legacy + ": " + e);
+			return legacy;
+		}
+		return current;
+	}
+
 	private static void applyFlags() {
 		Properties file = new Properties();
-		Path cfg = gameDir().resolve("config").resolve("mcopt.properties");
+		Path cfg = configPath(gameDir().resolve("config"));
 		if (Files.isRegularFile(cfg)) {
 			try (Reader r = Files.newBufferedReader(cfg, StandardCharsets.UTF_8)) {
 				file.load(r);
@@ -167,7 +182,7 @@ public final class Profile {
 
 	private static void writeDefault(Path cfg, String name) {
 		String text = """
-			# mcopt settings. Written on first launch; edit freely.
+			# Ferrivoxel settings. Written on first launch; edit freely.
 			#
 			# The indie profile: mcopt's own terrain renderer on Apple Metal (no Sodium), plus measured startup and
 			# thread-priority options. To turn all of it off (vanilla's renderer), change the next line to:  profile=none

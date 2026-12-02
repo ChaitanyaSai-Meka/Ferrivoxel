@@ -1,4 +1,4 @@
-# Cinderframe build and configuration guide
+# Ferrivoxel build and configuration guide
 
 **Objective:** improve gameplay frame times and memory efficiency on an Apple Silicon M3,
 using mcopt's existing native Metal renderer as the foundation. This is an unofficial experimental fork.
@@ -28,7 +28,7 @@ Run the normal `./tools/build-m3-mac` command. No test-skipping flags are needed
 * Java 25 and ARM64 requirements remain. Intel/Rosetta Java and macOS 14 or older remain blocked.
 
 Re-download and extract this revision into a NEW folder to avoid overwriting any local edits.
-Run `./tools/build-m3-mac` from the extracted cinderframe directory.
+Run `./tools/build-m3-mac` from the extracted ferrivoxel directory.
 If the probe or native compiler fails, keep the entire error output; do not remove the checks.
 This update is not a claim of a completed macOS 15.8.1 gameplay test.
 
@@ -73,7 +73,7 @@ From this extracted directory:
 If executable permissions were lost:
 `chmod +x gradlew tools/release tools/test-m3 tools/build-m3-mac`.
 
-Output: `dist/cinderframe-0.3.0-alpha.2-cinderframe.1.jar`.
+Output: `dist/ferrivoxel-0.3.0-alpha.2-ferrivoxel.1.jar`.
 The script checks architecture/JDK, runs pure-Java and comparison-tool tests, builds native and Java code,
 then verifies package contents. It does not install mods or modify an instance.
 
@@ -83,7 +83,7 @@ Sodium-dependent Iris and Better Block Entities are not supported. Begin without
 This fork does not bundle Fabric API. Do not paste a Fabulously Optimized mod list into this instance:
 that pack's Sodium-based integration is a separate compatibility combination.
 
-Launch once, quit and edit `config/mcopt.properties`:
+Launch once, quit and edit `config/ferrivoxel.properties`:
 
 ```properties
 profile=m3-balanced
@@ -167,4 +167,4 @@ Do not install over an existing instance or overwrite worlds. Report measurement
 
 Upstream: https://github.com/noahdunnagan/mcopt
 Pinned commit: 7b1d0fb49b4aa03f0a8ebd31a42f93c5fa1cbc6c.
-Fork version: 0.3.0-alpha.2-cinderframe.1. See LICENSE, NOTICE, UPSTREAM-README.md and RESEARCH.md.
+Fork version: 0.3.0-alpha.2-ferrivoxel.1. See LICENSE, NOTICE, UPSTREAM-README.md and RESEARCH.md.

@@ -2,7 +2,7 @@
 	"schemaVersion": 1,
 	"id": "mcopt-metal",
 	"version": "${version}",
-	"name": "Cinderframe",
+	"name": "Ferrivoxel",
 	"description": "Apple Silicon Metal renderer for Minecraft, based on mcopt.",
 	"license": ["Apache-2.0"],
 	"authors": ["Noah Dunnagan"],
