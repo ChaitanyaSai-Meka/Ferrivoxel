@@ -168,3 +168,26 @@ Do not install over an existing instance or overwrite worlds. Report measurement
 Upstream: https://github.com/noahdunnagan/mcopt
 Pinned commit: 7b1d0fb49b4aa03f0a8ebd31a42f93c5fa1cbc6c.
 Fork version: 0.3.0-alpha.2-ferrivoxel.1. See LICENSE, NOTICE, UPSTREAM-README.md and RESEARCH.md.
+
+## MakeUp Ultra Fast 9.6 block damage milestone
+
+Place the original MakeUp-UltraFast-9.6.zip from [Modrinth release 9.6](https://modrinth.com/shader/makeup-ultra-fast-shaders/version/t4YRxQug)
+in the instance's shaderpacks folder. Keep it zipped. Add the following to config/ferrivoxel.properties and restart:
+
+```properties
+profile=m3-balanced
+mcopt.makeup96.damage=true
+```
+
+The Metal backend compiles the pack's Low gbuffers_damagedblock vertex and fragment programs for the ordinary
+crumbling draw. The destroy-stage sampler, transformed UVs, projection, block depth and multiplicative
+blend come from Minecraft. Color attachment zero serves as the pass's single draw buffer.
+The pack does not sample scene depth, a previous frame or a screen-sized intermediate in this pass.
+The game supplies alpha testing for the destroy-stage overlay through the compatibility wrapper.
+The separate translucent OIT variants and all other pack programs use the stock renderer.
+
+In Survival in the Overworld, hold attack on a stone block with an empty hand, then release before it breaks.
+Watch the crack pattern advance and disappear. Vanilla draws cracks too. For a visual A/B,
+repeat under the Blindness effect about 3.3 blocks from the face. The stock fragment program fogs the crack
+overlay, whereas the pack's damage fragment uses the destroy texture directly. Check latest.log for
+"Loaded MakeUp 9.6 Low gbuffers_damagedblock". Set mcopt.makeup96.damage=false and restart to compare.
