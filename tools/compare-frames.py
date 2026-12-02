@@ -24,6 +24,18 @@ def summarize(path,skip_seconds,duration_seconds):
         'mean_render_thread_alloc_kib':statistics.mean(float(r['allocKb']) for r in chosen),
         'over_33_3ms':sum(v>33333 for v in frame),'over_50ms':sum(v>50000 for v in frame)}
 
+def delta(baseline, candidate):
+    def percent(key):
+        before = baseline[key]
+        return 100 * (candidate[key] - before) / before if before else None
+
+    return {
+        'average_submit_fps_pct': percent('average_submit_fps'),
+        'one_percent_low_pct': percent('one_percent_low_submit_fps'),
+        'p99_ms_delta': candidate['p99_ms'] - baseline['p99_ms'],
+        'alloc_kib_pct': percent('mean_render_thread_alloc_kib'),
+    }
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('baseline');p.add_argument('candidate')
@@ -35,6 +47,7 @@ def main():
     try:
         result={name:summarize(path,a.skip_seconds,a.duration_seconds) for name,path in [('baseline',a.baseline),('candidate',a.candidate)]}
     except (ValueError,KeyError,OSError) as e:p.error(str(e))
+    result['delta'] = delta(result['baseline'], result['candidate'])
     result['definition']='1% low = reciprocal of mean slowest ceil(1% of frames); percentiles use nearest rank. Submit intervals, not displayed FPS.'
     print(json.dumps(result,indent=2))
 if __name__=='__main__':main()

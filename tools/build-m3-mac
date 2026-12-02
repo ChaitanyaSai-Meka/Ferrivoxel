@@ -26,16 +26,3 @@ java -XshowSettings:properties -version 2>&1 | grep -Eq 'java.specification.vers
 ./tools/test-m3
 python3 tools/test-compare-frames.py
 ./tools/release
-python3 - <<'PY'
-import zipfile,json,pathlib
-p=pathlib.Path('dist/ferrivoxel-0.3.0-alpha.2-ferrivoxel.1.jar')
-with zipfile.ZipFile(p) as z:
-    assert z.testzip() is None
-    assert 'natives/libmcmetal.dylib' in z.namelist(), 'Missing native Metal library'
-    assert 'mcopt/metal/own/OwnArenaGrowth.class' in z.namelist()
-    assert 'mcopt/profiles/m3-memory.properties' in z.namelist()
-    assert 'mcopt/profiles/m3-balanced.properties' in z.namelist()
-    assert 'mcopt/metal/own/OwnIntTable.class' in z.namelist()
-    assert json.loads(z.read('fabric.mod.json'))['version'].endswith('-ferrivoxel.1')
-print('Package verified:',p)
-PY

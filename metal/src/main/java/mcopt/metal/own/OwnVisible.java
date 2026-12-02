@@ -4,7 +4,6 @@ package mcopt.metal.own;
 
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicIntegerArray;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 
 /**
@@ -76,21 +75,21 @@ public final class OwnVisible {
 			if (n == scratch.length) scratch = Arrays.copyOf(scratch, n * 2);
 			scratch[n++] = s;
 		}
+		if (n < filled) Arrays.fill(scratch, n, filled, null);
 		int[] pos = position;
-		if (PRIMITIVE_ORDER) {
+		if (n > 1 && PRIMITIVE_ORDER) {
 			order.ensure(n);
 			if (ordered.length < n) ordered = new SectionRenderDispatcher.RenderSection[Math.max(n, ordered.length * 2)];
 			for (int j = 0; j < n; j++) order.set(j, pos[scratch[j].index]);
 			order.sort(n);
 			for (int j = 0; j < n; j++) ordered[j] = scratch[order.index(j)];
-			System.arraycopy(ordered, 0, scratch, 0, n);
+			var previous = scratch;
+			scratch = ordered;
+			ordered = previous;
 			Arrays.fill(ordered, 0, n, null); // Do not retain sections/levels in the secondary buffer.
-		} else {
+		} else if (n > 1) {
 			Arrays.sort(scratch, 0, n, (a, b) -> Integer.compare(pos[a.index], pos[b.index]));
 		}
-		// the slots past n still hold earlier calls' sections (of earlier worlds too, after a level change): clear them so the scratch
-		// array doesn't keep those sections and everything they reach (their dispatcher, buffers, meshes, block entities, level) alive
-		if (n < filled) Arrays.fill(scratch, n, filled, null);
 		filled = n;
 		count[0] = n;
 		return scratch;

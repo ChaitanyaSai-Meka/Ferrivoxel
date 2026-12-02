@@ -6,6 +6,8 @@
 	"description": "Apple Silicon Metal renderer for Minecraft, based on mcopt.",
 	"license": ["Apache-2.0"],
 	"authors": ["Noah Dunnagan"],
+	"contributors": ["ChaitanyaSai-Meka"],
+	"contact": {"sources": "https://github.com/ChaitanyaSai-Meka/Ferrivoxel"},
 	"environment": "client",
 	"entrypoints": { "preLaunch": ["mcopt.metal.Preload"] },
 	"mixins": ["mcopt-metal.mixins.json", "mcopt-metal-lod.mixins.json", "mcopt-metal-gen.mixins.json", "mcopt-metal-own.mixins.json", "mcopt-metal-ownmesh.mixins.json", "mcopt-metal-startup.mixins.json", "mcopt-metal-qos.mixins.json", "mcopt-metal-cpu.mixins.json", "mcopt-metal-chunk.mixins.json", "mcopt-metal-alloc.mixins.json", "mcopt-metal-chunkio.mixins.json", "mcopt-metal-edge.mixins.json", "mcopt-metal-compat.mixins.json"],

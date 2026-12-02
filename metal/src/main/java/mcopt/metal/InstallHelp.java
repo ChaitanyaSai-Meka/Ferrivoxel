@@ -40,7 +40,7 @@ public final class InstallHelp {
 			+ "   ~/Library/Application Support/minecraft/mods (official launcher)\n"
 			+ "3. Start Minecraft with the Fabric profile.\n"
 			+ "\n"
-			+ "The README on the mcopt GitHub page has the details.";
+			+ "See the Ferrivoxel build and installation guide at https://github.com/ChaitanyaSai-Meka/Ferrivoxel/blob/main/START-HERE.md";
 	}
 
 	/** This jar's fabric.mod.json ("" if it can't be read). */

@@ -94,6 +94,25 @@ public final class Profile {
 		return current;
 	}
 
+	/** Visit child first so an explicit child setting wins over all ancestors. */
+	static Map<String, String> profileFlags(String name) throws IOException {
+		Map<String, String> flags = new TreeMap<>();
+		var visited = new java.util.HashSet<String>();
+		while (!name.isEmpty()) {
+			if (!visited.add(name)) throw new IOException("inheritance cycle at " + name);
+			Properties profile = new Properties();
+			try (InputStream in = Profile.class.getResourceAsStream("/mcopt/profiles/" + name + ".properties")) {
+				if (in == null) throw new IOException("unknown profile " + name);
+				profile.load(in);
+			}
+			name = profile.getProperty("inherits", "").trim();
+			profile.remove("inherits");
+			for (String key : profile.stringPropertyNames())
+				flags.putIfAbsent(key, profile.getProperty(key).trim());
+		}
+		return flags;
+	}
+
 	private static void applyFlags() {
 		Properties file = new Properties();
 		Path cfg = configPath(gameDir().resolve("config"));
@@ -109,17 +128,11 @@ public final class Profile {
 		if (!Files.exists(cfg)) writeDefault(cfg, name); // first launch: record the effective profile (none stays none)
 		Map<String, String> flags = new TreeMap<>();
 		if (!name.isEmpty() && !name.equals("none")) {
-			Properties p = new Properties();
-			try (InputStream in = Profile.class.getResourceAsStream("/mcopt/profiles/" + name + ".properties")) {
-				if (in == null) {
-					System.out.println("[mcopt] profile: no profile named '" + name + "' (ignored)");
-				} else {
-					p.load(in);
-				}
+			try {
+				flags.putAll(profileFlags(name));
 			} catch (IOException e) {
-				System.out.println("[mcopt] profile " + name + ": " + e);
+				System.out.println("[mcopt] profile " + name + ": " + e.getMessage());
 			}
-			p.stringPropertyNames().forEach(k -> flags.put(k, p.getProperty(k).trim()));
 			if (name.equals("alpha")) tier(flags);
 		}
 		file.stringPropertyNames().stream().filter(k -> k.startsWith("mcopt.")).forEach(k -> flags.put(k, file.getProperty(k).trim()));

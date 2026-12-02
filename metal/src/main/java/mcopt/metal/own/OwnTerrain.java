@@ -226,6 +226,16 @@ public final class OwnTerrain {
 	private volatile long arenaBuffer, arenaAddress;
 	/** Physical units reserved; logical OwnAlloc capacity still grows on its original schedule. Guarded by arenaLock. */
 	private int arenaPhysicalUnits;
+	/** Start/length pairs for one growth, reused under the arena write lock. */
+	private int[] arenaCopyRanges = new int[16];
+	private int arenaCopyCount;
+
+	private void rememberCopyRange(int start, int units) {
+		if (this.arenaCopyCount == this.arenaCopyRanges.length)
+			this.arenaCopyRanges = Arrays.copyOf(this.arenaCopyRanges, this.arenaCopyCount * 2);
+		this.arenaCopyRanges[this.arenaCopyCount++] = start;
+		this.arenaCopyRanges[this.arenaCopyCount++] = units;
+	}
 	// M3 Metal Lab: opt-in smaller growth steps; no change to mesh contents or GPU retirement.
 	private static final int ARENA_GROWTH_PERCENT = OwnArenaGrowth.configuredPercent(
 		System.getProperty("mcopt.own.arena.growthPercent", "200"));
@@ -992,14 +1002,26 @@ public final class OwnTerrain {
 			}
 			growthKind = "arena-copy";
 			long buffer = OwnNative.buffer(this.ctx, newCap * ARENA_QUAD, true);
-			long address = OwnNative.contents(buffer);
-			synchronized (this.quadAlloc) {
-				this.quadAlloc.visitCopyRanges((65536 + ARENA_QUAD - 1) / ARENA_QUAD, (start, length) -> {
-					long offset = (long) start * ARENA_QUAD;
-					MemoryUtil.memCopy(this.arenaAddress + offset, address + offset, (long) length * ARENA_QUAD);
-				});
+			if (buffer == 0) throw new OutOfMemoryError("Metal terrain arena allocation failed");
+			long address;
+			try {
+				address = OwnNative.contents(buffer);
+				if (address == 0) throw new IllegalStateException("Metal terrain arena has no CPU address");
+				this.arenaCopyCount = 0;
+				synchronized (this.quadAlloc) {
+					this.quadAlloc.visitCopyRanges((65536 + ARENA_QUAD - 1) / ARENA_QUAD, this::rememberCopyRange);
+				}
+				// Frees may shorten live ranges after the snapshot. New allocations require the arena read lock.
+				for (int i = 0; i < this.arenaCopyCount; i += 2) {
+					long offset = (long) this.arenaCopyRanges[i] * ARENA_QUAD;
+					long bytes = (long) this.arenaCopyRanges[i + 1] * ARENA_QUAD;
+					MemoryUtil.memCopy(this.arenaAddress + offset, address + offset, bytes);
+				}
+				this.releaseQueue.add(this.arenaBuffer);
+			} catch (Throwable failure) {
+				OwnNative.release(buffer);
+				throw failure;
 			}
-			this.releaseQueue.add(this.arenaBuffer);
 			this.arenaAddress = address;
 			this.arenaBuffer = buffer;
 			this.arenaPhysicalUnits = (int) newCap;
@@ -1008,8 +1030,9 @@ public final class OwnTerrain {
 			}
 			System.out.println("mcopt-own: arena grown to " + newCap * ARENA_QUAD / (1 << 20) + " MB");
 		} finally {
+			int physicalUnits = this.arenaPhysicalUnits;
 			this.arenaLock.writeLock().unlock();
-			OwnGrowth.end(growthKind, growthStart, (long) oldUnits * ARENA_QUAD, (long) newUnits * ARENA_QUAD, (long) this.arenaPhysicalUnits * ARENA_QUAD);
+			OwnGrowth.end(growthKind, growthStart, (long) oldUnits * ARENA_QUAD, (long) newUnits * ARENA_QUAD, (long) physicalUnits * ARENA_QUAD);
 		}
 	}
 

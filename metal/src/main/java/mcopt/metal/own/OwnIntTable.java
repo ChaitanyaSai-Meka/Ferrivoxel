@@ -21,7 +21,7 @@ final class OwnIntTable {
     int get(int key) {
         int slot = mix(key) & mask;
         for (int n = 0; n < slots.length(); n++, slot = (slot + 1) & mask) {
-            long word = slots.get(slot);
+            long word = slots.getAcquire(slot);
             if (word == 0) return 0;
             if ((int)(word >>> 32) == key) return (int)word;
         }
@@ -32,9 +32,9 @@ final class OwnIntTable {
         if (value <= 0) throw new IllegalArgumentException("positive value required");
         int slot = mix(key) & mask;
         for (int n = 0; n < slots.length(); n++, slot = (slot + 1) & mask) {
-            long word = slots.get(slot);
+            long word = slots.getAcquire(slot);
             if (word == 0) {
-                slots.set(slot, ((long)key << 32) | (value & 0xffffffffL));
+                slots.setRelease(slot, ((long)key << 32) | (value & 0xffffffffL));
                 size++;
                 return value;
             }
