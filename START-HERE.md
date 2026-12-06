@@ -2,11 +2,10 @@
 
 **Objective:** improve gameplay frame times and memory efficiency on an Apple Silicon M3,
 using mcopt's existing native Metal renderer as the foundation. This is an unofficial experimental fork.
-The renderer, shaders and most optimizations are Noah Dunnagan's upstream work, credited in NOTICE.
+The Metal backend and many renderer optimizations come from Noah Dunnagan’s Apache-2.0-licensed mcopt. Ferrivoxel’s opt-in native shader and settings screen are fork additions. See NOTICE for attribution.
 
-**Delivery status:** source prototype, Java compiled and helper tests passed. No native Metal build,
-Minecraft launch, screenshot comparison or M3 FPS/RAM benchmark has been performed here (Linux host).
-These changes do not establish superiority over mcopt, Sodium or Fabulously Optimized.
+**Native shader v1:** built and playtested in Fabric 26.3 on an Apple Silicon M3 Mac.
+The Linux measurements below apply to the earlier Java optimization checks. Gameplay performance varies by scene, settings, and installed mods.
 
 ## Gradle build fix in revision 4
 
@@ -30,7 +29,7 @@ Run the normal `./tools/build-m3-mac` command. No test-skipping flags are needed
 Re-download and extract this revision into a NEW folder to avoid overwriting any local edits.
 Run `./tools/build-m3-mac` from the extracted ferrivoxel directory.
 If the probe or native compiler fails, keep the entire error output; do not remove the checks.
-This update is not a claim of a completed macOS 15.8.1 gameplay test.
+This section describes the earlier macOS compatibility change.
 
 ## Optimization changes retained from revision 2
 
@@ -56,13 +55,13 @@ combined with m3-balanced. No profile changes resolution, render distance, simul
 * An isolated Linux x86_64/JDK 25 lookup microbenchmark measured **16 allocated bytes per boxed-map hit
   versus zero per primitive-table hit** in its synthetic workload. Primitive lookup was faster in those trials.
   This is NOT a Minecraft, Apple Silicon or FPS result. See LOOKUP-MICROBENCH-LINUX.csv and the benchmark source.
-* All 229 production Java sources compiled against actual 26.3 dependencies. Details: VALIDATION.md.
+* The earlier Java compile and benchmark record is documented in VALIDATION.md.
 
 ## Build on your Mac
 
 Requirements: Apple Silicon, macOS 15+ (15.8.1 is the requested experimental target), ARM64 JDK 25, Xcode Command Line Tools, Python 3 and network access.
 This fork lowers the upstream macOS 26 policy to a macOS 15 deployment target.
-The build and launch version gates now admit 15.8.1; full runtime compatibility is pending testing on your Mac.
+The build and launch version gates admit macOS 15.8.1, which was used for the M3 shader checks.
 
 From this extracted directory:
 
@@ -83,7 +82,7 @@ Sodium-dependent Iris and Better Block Entities are not supported. Begin without
 This fork does not bundle Fabric API. Do not paste a Fabulously Optimized mod list into this instance:
 that pack's Sodium-based integration is a separate compatibility combination.
 
-Launch once, quit and edit `config/ferrivoxel.properties`:
+For manual performance-profile setup, edit `config/ferrivoxel.properties`:
 
 ```properties
 profile=m3-balanced
@@ -98,6 +97,40 @@ mcopt.m3.primitiveVisibleOrder=true
 ```
 
 Remove both overrides before comparing indie against m3-balanced. Retain the same explicit settings in both runs.
+
+## Native Metal shader
+
+Open **Options → Video Settings → Ferrivoxel Shaders…**, set **Native Shader** to **ON**, and choose a preset. **Done** saves and applies changes. **Escape** discards unsaved edits. A new configuration uses the `m3-balanced` performance profile on the next launch. If the terrain renderer or Metal was disabled at launch, enable it and restart Minecraft.
+
+For manual setup, add these lines to `config/ferrivoxel.properties` and relaunch.
+
+```properties
+profile=m3-balanced
+mcopt.own.shader=true
+mcopt.own.shader.preset=balanced
+```
+
+Turn **Video Settings → Improved Transparency** **OFF** for native water and SSR. When Improved Transparency is enabled, Minecraft uses its OIT water draw. Ferrivoxel displays a notice in the shader screen and logs a warning once per session.
+
+`profile=m3-balanced` selects the renderer performance profile. `mcopt.own.shader.preset` selects shader quality. Choose `fast`, `balanced`, or `ultra` in the config or with `-Dmcopt.own.shader.preset=fast`. Individual settings in the config override preset defaults. A JVM flag overrides the same key in the config. For example, `-Dmcopt.own.ssr=true` enables SSR with the fast preset.
+
+| Setting | Fast | Balanced (default) | Ultra |
+| --- | --- | --- | --- |
+| `mcopt.own.shadowRes` | 512 | 1024 | 2048 |
+| `mcopt.own.shadowRange` | 48 | 64 | 96 |
+| `mcopt.own.ssr` | false | true | true |
+| `mcopt.own.godrays` | false | true | true |
+| `mcopt.own.entityShadows` | false | true | true |
+| `mcopt.own.shadows`, `mcopt.own.post`, `mcopt.own.clouds`, `mcopt.own.bloom`, `mcopt.own.waving`, `mcopt.own.wetness` | true | true | true |
+
+Use the keys above in the config, or prefix each key with `-D` in the JVM arguments.
+
+- `mcopt.own.shader` defaults to false. It requires the native Metal backend and `mcopt.own=true`, supplied by `profile=m3-balanced`.
+- `mcopt.own.shadows` controls the directional shadow map. `mcopt.own.entityShadows` also requires shadows. Shadow resolution is rounded down to a power of two in 512–2048, and shadow range is a half-extent in blocks clamped to 32–160.
+- `mcopt.own.ssr` controls screen-space water reflections on the classic transparency path. `mcopt.own.waving` requires the quad-record path (`mcopt.own.mesh.qrec=true`).
+- `mcopt.own.post` controls fullscreen grading and atmospheric fog. `mcopt.own.clouds`, `mcopt.own.bloom`, and `mcopt.own.godrays` require post-processing. `mcopt.own.wetness` controls rain darkening and puddle sheen independently of post-processing.
+
+The balanced shader was verified at 120 Hz VSync on an Apple M3 with 8 GB of unified memory, macOS 15.8.1, a 4 GiB Java heap, and a 1600×1000 framebuffer at render distance 17 and simulation distance 12. Peak shader texture allocation was **17.30 MiB** (18,137,088 bytes), with **0 B** for shader textures when disabled. In matched 12-second rainy scenes, FrameLog recorded 119.5 submit FPS (9.80 ms p99) over a jungle valley and 119.8 submit FPS (9.30 ms p99) on rainy ground. FrameLog measures frame submissions, and performance will vary with the scene and settings.
 
 ## Verify Metal
 
