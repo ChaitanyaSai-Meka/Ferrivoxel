@@ -33,6 +33,7 @@ final class OwnFrapi implements OwnApi.Mesher {
 	private @Nullable Supplier<VertexConsumer> translucent;
 	private @Nullable VertexConsumer translucentSink;
 	private final float[] p = new float[12], uv = new float[8];
+	private float blockY;
 	private final int[] abgr = new int[4], light = new int[4];
 
 	private OwnFrapi() {
@@ -49,6 +50,7 @@ final class OwnFrapi implements OwnApi.Mesher {
 
 	@Override
 	public void block(float x, float y, float z, BlockAndTintGetter level, BlockPos pos, BlockState state, BlockStateModel model, long seed) {
+		if (this.quads.windKind != 0) this.blockY = y;
 		this.blocks.tesselateBlock(this.emitter, x, y, z, level, pos, state, model, seed);
 	}
 
@@ -68,8 +70,11 @@ final class OwnFrapi implements OwnApi.Mesher {
 				int c = quad.color(v);
 				abgr[v] = c & 0xFF00FF00 | (c & 0xFF0000) >> 16 | (c & 0xFF) << 16;
 				light[v] = quad.lightmap(v);
+				if (this.quads.lightingMaterial != 0) light[v] = this.quads.tagMaterialLight(light[v]);
 			}
-			this.quads.layers[layer == ChunkSectionLayer.SOLID ? 0 : 1].quad(p, abgr, uv, light);
+			OwnQuads.Layer output = this.quads.layers[layer == ChunkSectionLayer.SOLID ? 0 : 1];
+			if (this.quads.windKind != 0) output.windTag = this.quads.windTag(p, this.blockY);
+			output.quad(p, abgr, uv, light);
 			return;
 		}
 		VertexConsumer sink = this.translucentSink;

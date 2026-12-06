@@ -144,6 +144,10 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.recording = null;
 	}
 
+	void restoreScissor() {
+		Native.scissor(this.enc, this.scissor[0], this.scissor[1], this.scissor[2], this.scissor[3]);
+	}
+
 	/**
 	 * Someone outside the backend split this pass (ended its render encoder and reopened it on the same attachments, as our
 	 * own near terrain's occlusion does): the reopened encoder has no state, so everything the frontend set binds again

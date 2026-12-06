@@ -114,6 +114,7 @@ public final class Profile {
 	}
 
 	private static void applyFlags() {
+		ShaderSettings.captureJvm(System.getProperties());
 		Properties file = new Properties();
 		Path cfg = configPath(gameDir().resolve("config"));
 		if (Files.isRegularFile(cfg)) {
@@ -124,8 +125,9 @@ public final class Profile {
 			}
 		}
 		String name = System.getProperty("mcopt.profile", file.getProperty("profile", "")).trim();
+		boolean implicitProfile = name.isEmpty();
 		if (name.isEmpty()) name = DEFAULT;
-		if (!Files.exists(cfg)) writeDefault(cfg, name); // first launch: record the effective profile (none stays none)
+		if (!Files.exists(cfg)) writeDefault(cfg, name, implicitProfile); // first launch: record the effective profile (none stays none)
 		Map<String, String> flags = new TreeMap<>();
 		if (!name.isEmpty() && !name.equals("none")) {
 			try {
@@ -136,7 +138,6 @@ public final class Profile {
 			if (name.equals("alpha")) tier(flags);
 		}
 		file.stringPropertyNames().stream().filter(k -> k.startsWith("mcopt.")).forEach(k -> flags.put(k, file.getProperty(k).trim()));
-		if (flags.isEmpty()) return;
 		StringBuilder set = new StringBuilder(), kept = new StringBuilder();
 		flags.forEach((k, v) -> {
 			if (System.getProperty(k) == null) {
@@ -146,8 +147,13 @@ public final class Profile {
 				kept.append(' ').append(k).append('=').append(System.getProperty(k));
 			}
 		});
-		System.out.println("[mcopt] profile " + (name.isEmpty() ? "(config only)" : name) + ": set" + set
+		if (!flags.isEmpty()) System.out.println("[mcopt] profile " + (name.isEmpty() ? "(config only)" : name) + ": set" + set
 			+ (kept.isEmpty() ? "" : "; kept from the command line:" + kept));
+		ShaderPreset preset = ShaderPreset.apply(System.getProperties());
+		if (preset != null) System.out.println("[Ferrivoxel] native shader preset=" + preset.id()
+			+ " (shadowRes=" + System.getProperty("mcopt.own.shadowRes") + ", shadowRange=" + System.getProperty("mcopt.own.shadowRange")
+			+ ", ssr=" + System.getProperty("mcopt.own.ssr") + ", godrays=" + System.getProperty("mcopt.own.godrays")
+			+ ", entityShadows=" + System.getProperty("mcopt.own.entityShadows") + ")");
 	}
 
 	/** Small tier: GPU cores < 10 or RAM <= 8 GB, or either unreadable. Logs the tier and drops {@link #SMALL_OUT}. */
@@ -193,7 +199,7 @@ public final class Profile {
 		}
 	}
 
-	private static void writeDefault(Path cfg, String name) {
+	private static void writeDefault(Path cfg, String name, boolean implicitProfile) {
 		String text = """
 			# Ferrivoxel settings. Written on first launch; edit freely.
 			#
@@ -203,12 +209,16 @@ public final class Profile {
 			#
 			# Single switches win over the profile, e.g. our renderer off but the rest on:
 			#mcopt.own=false
+			# Native shader (opt-in). Shader presets: fast, balanced, ultra. Individual options override the preset.
+			#mcopt.own.shader=true
+			#mcopt.own.shader.preset=balanced
 			# Far terrain (EXPERIMENTAL, off by default; for Macs with 10 or more GPU cores): remove the # below.
 			#mcopt.lod=true
 			""".formatted(name);
 		try {
 			Files.createDirectories(cfg.getParent());
 			Files.writeString(cfg, text, StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+			if (implicitProfile) ShaderSettings.recordFirstLaunchConfig(text);
 			System.out.println("[mcopt] profile: wrote " + cfg + " (profile=" + name + ")");
 		} catch (IOException e) {
 			System.out.println("[mcopt] profile: can't write " + cfg + ": " + e);

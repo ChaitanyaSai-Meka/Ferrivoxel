@@ -537,6 +537,8 @@ public final class OwnQuads {
 			this.mk2[b][i] = k2l | (long) ca << 32 | (long) cb << 40 | (long) reason << 48;
 		}
 
+		int windTag;
+
 		void quad(float[] p, int[] abgr, float[] uv, int[] light) {
 			if (OwnGridStat.ON) OwnGridStat.quad(this == OwnGridStat.solidOf(this) ? 0 : 1, p);
 			if (OwnQrStat.ON) OwnQrStat.quad(this == OwnGridStat.solidOf(this) ? 0 : 1, p, abgr, uv, light);
@@ -622,6 +624,10 @@ public final class OwnQuads {
 				if (!OwnQrec.write(r, d, this.hinted, this.hintGreys, this.hintTint)) {
 					OwnQrec.stub(r, 0);  // (its quad index is set when the layer is placed)
 					this.stubs++;
+				}
+				if (this.windTag != 0) {
+					MemoryUtil.memPutInt(r, MemoryUtil.memGetInt(r) | this.windTag << 21);
+					this.windTag = 0;
 				}
 				this.hinted = false;
 			}
@@ -731,6 +737,28 @@ public final class OwnQuads {
 		return this.groups;
 	}
 
+	int lightingMaterial;
+	int windKind;
+
+	int tagMaterialLight(int light) {
+		// Save the original block-light level in the low skylight nibble. The shader restores both lightmap levels.
+		return (light & ~0x000F00FF) | ((light & 0xF0) << 12) | this.lightingMaterial;
+	}
+
+	int windTag(float[] p, float blockY) {
+		int kind = this.windKind;
+		if (kind == 0) return 0;
+		// Upper halves share the lower plants' material but start with full sway.
+		if (kind == 4) return (1 << 8) | 255;
+		if (kind == 2) return (2 << 8) | 255;
+		int tag = kind << 8;
+		for (int corner = 0; corner < 4; corner++) {
+			float height = Math.clamp(p[corner * 3 + 1] - blockY, 0f, 1f);
+			tag |= Math.round(height * 3f) << (corner * 2);
+		}
+		return tag;
+	}
+
 	/** A block model quad, as VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
 	public void put(int layer, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
 		int emission = quad.materialInfo().lightEmission();
@@ -746,10 +774,12 @@ public final class OwnQuads {
 			uv[v * 2 + 1] = Float.intBitsToFloat((int) packedUv);
 			abgr[v] = toABGR(instance.getColor(v));
 			light[v] = LightCoordsUtil.lightCoordsWithEmission(instance.getLightCoords(v), emission);
+			if (this.lightingMaterial != 0) light[v] = this.tagMaterialLight(light[v]);
 		}
 		if (OwnMergeStat.ON) this.layers[layer].spriteOk = !quad.materialInfo().sprite().contents().isAnimated();
 		if (OwnQrec.ON) {
 			Layer l = this.layers[layer];
+			if (this.windKind != 0) l.windTag = this.windTag(p, y);
 			l.hinted = this.hinted;
 			l.hintGreys = this.hintGreys;
 			l.hintTint = this.hintTint;
@@ -780,6 +810,8 @@ public final class OwnQuads {
 		}
 	}
 
+	boolean lavaFluid;
+
 	/** FluidRenderer's builder for an own layer: only the BLOCK-format addVertex it calls is supported. */
 	private final class FluidSink implements VertexConsumer {
 		private final int layer;
@@ -790,6 +822,7 @@ public final class OwnQuads {
 
 		@Override
 		public void addVertex(float x, float y, float z, int color, float u, float v, int overlayCoords, int lightCoords, float nx, float ny, float nz) {
+			if (OwnQuads.this.lavaFluid) lightCoords = (lightCoords & ~255) | OwnTerrain.LAVA_LIGHT;
 			OwnQuads.this.fluidVertex(this.layer, x, y, z, color, u, v, lightCoords);
 		}
 

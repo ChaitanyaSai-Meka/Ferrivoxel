@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define OWN_MAX_LAYOUTS 64
+#define OWN_BLOOM_LEVELS 3
 
 typedef struct {
 	MTLPixelFormat colors[MAX_COLORS];
@@ -13,6 +14,13 @@ typedef struct {
 	int cutout;
 	id<MTLRenderPipelineState> pso;
 } OwnLayout;
+
+typedef struct {
+	id<MTLTexture> world, levels[OWN_BLOOM_LEVELS];
+	id<MTLRenderPipelineState> composite, grade, compositeFog, compositeClouds, compositeFogRays, compositeCloudsRays, cloudField, prefilter, down, up, sky;
+	MTLRenderPassDescriptor *pass;
+	MTLPixelFormat format;
+} OwnPost;
 
 typedef struct {
 	Ctx *ctx;
@@ -33,6 +41,17 @@ typedef struct {
 	id<MTLBuffer> qUnits;                          // its unit list (QuadFrame.listCap entries)
 	id<MTLBuffer> soOcc, soHead, soFaces;
 	id<MTLTexture> soTex, soViews[16], soNone;
+	id<MTLTexture> shadowMap;
+	id<MTLRenderPipelineState> shadowSolid, shadowCutout, shadowEntity;
+	id<MTLRenderCommandEncoder> shadowEncoder;
+	id<MTLDepthStencilState> shadowDepth;
+	id<MTLSamplerState> shadowCompare;
+	MTLRenderPassDescriptor *shadowPass;
+	OwnPost *post;
+	id<MTLTexture> reflectionPrivate;  // only when the post snapshot cannot be reused
+	id<MTLTexture> reflectionSource;   // borrowed for this translucent batch
+	bool ssr;
+	id<MTLTexture> opaqueDepth;  // native water only, one private texture for the current framebuffer
 	int soW, soH, soMips;
 	uint8_t soParams[256];
 	int soLength, soSpan;
@@ -130,6 +149,8 @@ typedef struct {
 	id<MTLBuffer> a1sGBufs[4];
 } Own;
 
+static void ownDelete(Own *w);
+
 static void ownErr(NSError *e, const char *what, char *err, int cap) {
 	if (err && cap > 0) snprintf(err, cap, "%s: %s", what, e ? e.description.UTF8String : "unknown error");
 }
@@ -148,6 +169,7 @@ Own *mco_new(Ctx *ctx, const char *source, int compact, int fat, int cpuClip, ch
 		Own *w = calloc(1, sizeof(Own));
 		w->ctx = ctx;
 		w->library = lib;
+		w->ssr = strstr(source, "#define OWN_NATIVE_SSR 1\n") != NULL;
 		w->compact = compact;
 		w->fat = fat;
 		w->cpuClip = cpuClip;
@@ -163,6 +185,7 @@ Own *mco_new(Ctx *ctx, const char *source, int compact, int fat, int cpuClip, ch
 			*slots[i] = fn ? [ctx->device newComputePipelineStateWithFunction:fn error:&e] : nil;
 			if (!*slots[i]) {
 				ownErr(e, kernels[i], err, errCap);
+				ownDelete(w);
 				return NULL;
 			}
 		}
@@ -199,6 +222,7 @@ Own *mco_new(Ctx *ctx, const char *source, int compact, int fat, int cpuClip, ch
 			id<MTLFunction> fs = [lib newFunctionWithName:@"own_fs" constantValues:cv error:&e];
 			if (!fs) {
 				ownErr(e, "own_fs", err, errCap);
+				ownDelete(w);
 				return NULL;
 			}
 			if (c == 4) w->fsCutoutLevel = fs;
@@ -211,6 +235,7 @@ Own *mco_new(Ctx *ctx, const char *source, int compact, int fat, int cpuClip, ch
 		w->fsFlat = [lib newFunctionWithName:@"own_fs_flat" constantValues:[[MTLFunctionConstantValues new] autorelease] error:&e];
 		if (!w->vs || !w->vsTranslucent || !w->vsQuads) {
 			snprintf(err, errCap, "own terrain.metal: no own_vs");
+			ownDelete(w);
 			return NULL;
 		}
 		MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor new] autorelease];
@@ -231,6 +256,7 @@ Own *mco_new(Ctx *ctx, const char *source, int compact, int fat, int cpuClip, ch
 			w->fsAlpha = [lib newFunctionWithName:@"own_fs_alpha" constantValues:acv error:&e];
 			if (!w->fsAlpha) {
 				ownErr(e, "own_fs_alpha", err, errCap);
+				ownDelete(w);
 				return NULL;
 			}
 		}
@@ -878,16 +904,581 @@ drawCall:
 	return 1;
 }
 
+void mco_shadow_release(Own *w) {
+	[w->shadowMap release];
+	w->shadowMap = nil;
+	[w->shadowEntity release];
+	w->shadowEntity = nil;
+}
+
+static int ownShadowResources(Own *w, int size, char *err, int errCap) {
+	if (!w->shadowSolid) {
+		NSError *e = nil;
+		MTLFunctionConstantValues *constants = [[[MTLFunctionConstantValues alloc] init] autorelease];
+		bool compact = w->compact != 0;
+		[constants setConstantValue:&compact type:MTLDataTypeBool atIndex:1];
+		id<MTLFunction> vs = [[w->library newFunctionWithName:@"own_shadow_vs" constantValues:constants error:&e] autorelease];
+		id<MTLFunction> fs = [[w->library newFunctionWithName:@"own_shadow_fs"] autorelease];
+		if (!vs || !fs) { ownErr(e, "shadow functions", err, errCap); return 0; }
+		MTLRenderPipelineDescriptor *pd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+		pd.vertexFunction = vs;
+		pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+		pd.label = @"Ferrivoxel shadow solid";
+		id<MTLRenderPipelineState> solid = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+		if (!solid) { ownErr(e, "shadow solid pipeline", err, errCap); return 0; }
+		pd.fragmentFunction = fs;
+		pd.label = @"Ferrivoxel shadow cutout";
+		w->shadowCutout = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+		if (!w->shadowCutout) { [solid release]; ownErr(e, "shadow cutout pipeline", err, errCap); return 0; }
+		w->shadowSolid = solid;
+		MTLDepthStencilDescriptor *ds = [[[MTLDepthStencilDescriptor alloc] init] autorelease];
+		ds.depthCompareFunction = MTLCompareFunctionLessEqual;
+		ds.depthWriteEnabled = YES;
+		w->shadowDepth = [w->ctx->device newDepthStencilStateWithDescriptor:ds];
+		MTLSamplerDescriptor *sampler = [[[MTLSamplerDescriptor alloc] init] autorelease];
+		sampler.compareFunction = MTLCompareFunctionLessEqual;
+		sampler.minFilter = sampler.magFilter = MTLSamplerMinMagFilterLinear;
+		sampler.sAddressMode = sampler.tAddressMode = MTLSamplerAddressModeClampToEdge;
+		w->shadowCompare = [w->ctx->device newSamplerStateWithDescriptor:sampler];
+		w->shadowPass = [[MTLRenderPassDescriptor alloc] init];
+		w->shadowPass.depthAttachment.loadAction = MTLLoadActionClear;
+		w->shadowPass.depthAttachment.storeAction = MTLStoreActionStore;
+		w->shadowPass.depthAttachment.clearDepth = 1.0;
+	}
+	if (!w->shadowMap) {
+		MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+			width:size height:size mipmapped:NO];
+		desc.storageMode = MTLStorageModePrivate;
+		desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+		desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		w->shadowMap = [w->ctx->device newTextureWithDescriptor:desc];
+		if (!w->shadowMap) { snprintf(err, errCap, "could not allocate %d x %d shadow depth", size, size); return 0; }
+		w->shadowMap.label = @"Ferrivoxel shadow depth";
+		printf("mcopt-own shader: shadow depth %dx%d, %zu bytes\n", size, size,
+			(size_t) w->shadowMap.allocatedSize);
+	}
+	return 1;
+}
+
+int mco_shadow_draw(Own *w, Enc *enc, int size, const void *frame, const void *fraction, id<MTLBuffer> arena, id<MTLBuffer> sections,
+	id<MTLBuffer> records, id<MTLBuffer> lists, id<MTLBuffer> args, int listCap, const void *cull, int sectionCount,
+	id<MTLTexture> atlas, id<MTLSamplerState> sampler, float entityRange, char *err, int errCap) {
+	@autoreleasepool {
+		if (!ownShadowResources(w, size, err, errCap)) return 0;
+		if (!args) return 1;
+		if (entityRange > 0 && !w->shadowEntity) {
+			NSError *e = nil;
+			MTLRenderPipelineDescriptor *pd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+			pd.label = @"Ferrivoxel entity shadow";
+			pd.vertexFunction = [[w->library newFunctionWithName:@"own_entity_shadow_vs"] autorelease];
+			pd.fragmentFunction = [[w->library newFunctionWithName:@"own_entity_shadow_fs"] autorelease];
+			pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+			if (!pd.vertexFunction || !pd.fragmentFunction) {
+				snprintf(err, errCap, "missing entity shadow shader functions");
+				return 0;
+			}
+			w->shadowEntity = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			if (!w->shadowEntity) { ownErr(e, "entity shadow pipeline", err, errCap); return 0; }
+		}
+		mc_pre_end_encoders(enc);
+		id<MTLComputeCommandEncoder> compute = [mc_profiled_compute(enc, mc_pre(enc), MTLDispatchTypeSerial) autorelease];
+		compute.label = @"Ferrivoxel shadow cull";
+		[compute setBytes:cull length:144 atIndex:0];
+		[compute setBuffer:sections offset:0 atIndex:1];
+		[compute setBuffer:records offset:0 atIndex:2];
+		[compute setBuffer:args offset:0 atIndex:3];
+		[compute setBuffer:lists offset:0 atIndex:4];
+		// Camera-only branches are disabled in this cull. Supply valid dummy bindings for them.
+		[compute setBuffer:lists offset:0 atIndex:5];
+		[compute setBuffer:lists offset:0 atIndex:8];
+		[compute setBuffer:lists offset:0 atIndex:9];
+		[compute setBuffer:lists offset:0 atIndex:10];
+		int solidOcc = w->soLength;
+		w->soLength = 0;
+		ownBindSolid(w, compute);
+		w->soLength = solidOcc;
+		[compute setComputePipelineState:w->reset];
+		[compute dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+		[compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+		[compute setComputePipelineState:w->cull];
+		[compute dispatchThreads:MTLSizeMake((NSUInteger) sectionCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+		[compute setComputePipelineState:w->finish];
+		[compute dispatchThreads:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(2, 1, 1)];
+		[compute endEncoding];
+
+		w->shadowPass.depthAttachment.texture = w->shadowMap;
+		id<MTLRenderCommandEncoder> r = [mc_frame_cmd(enc) renderCommandEncoderWithDescriptor:w->shadowPass];
+		w->shadowPass.depthAttachment.texture = nil;
+		r.label = @"Ferrivoxel shadow map";
+		[r setViewport:(MTLViewport) {0, 0, size, size, 0, 1}];
+		[r setDepthStencilState:w->shadowDepth];
+		[r setDepthBias:1.0f slopeScale:1.65f clamp:0.0018f];
+		[r setVertexBuffer:arena offset:0 atIndex:0];
+		[r setVertexBuffer:sections offset:0 atIndex:1];
+		[r setVertexBuffer:records offset:0 atIndex:2];
+		[r setVertexBuffer:lists offset:0 atIndex:3];
+		[r setVertexBytes:frame length:80 atIndex:4];
+		[r setVertexBytes:fraction length:16 atIndex:5];
+		[r setRenderPipelineState:w->shadowSolid];
+		[r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:w->quadIdx indexBufferOffset:0
+			indirectBuffer:args indirectBufferOffset:0];
+		[r setRenderPipelineState:w->shadowCutout];
+		[r setVertexBufferOffset:(NSUInteger) listCap * sizeof(uint32_t) atIndex:3];
+		[r setFragmentTexture:atlas atIndex:0];
+		[r setFragmentSamplerState:sampler atIndex:0];
+		[r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:w->quadIdx indexBufferOffset:0
+			indirectBuffer:args indirectBufferOffset:20];
+		if (entityRange > 0) {
+			w->shadowEncoder = [r retain];
+			[r setRenderPipelineState:w->shadowEntity];
+			[r setVertexBytes:frame length:64 atIndex:1];
+			[r setVertexBytes:&entityRange length:sizeof(entityRange) atIndex:2];
+		} else [r endEncoding];
+		return 1;
+	}
+}
+
+void mco_shadow_entity(Own *w, id<MTLBuffer> vertices, uint64_t offset, id<MTLBuffer> indices, id<MTLTexture> atlas,
+	id<MTLSamplerState> sampler, int count, int first, int baseVertex, int indexBytes) {
+	id<MTLRenderCommandEncoder> r = w->shadowEncoder;
+	[r setVertexBuffer:vertices offset:(NSUInteger) offset atIndex:0];
+	[r setFragmentTexture:atlas atIndex:0];
+	[r setFragmentSamplerState:sampler atIndex:0];
+	[r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count
+		indexType:indexBytes == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:indices
+		indexBufferOffset:(NSUInteger) first * indexBytes instanceCount:1 baseVertex:baseVertex baseInstance:0];
+}
+
+void mco_shadow_end(Own *w) {
+	[w->shadowEncoder endEncoding];
+	[w->shadowEncoder release];
+	w->shadowEncoder = nil;
+}
+
+static void ownPostReleaseTextures(OwnPost *post) {
+	[post->world release];
+	post->world = nil;
+	for (int i = 0; i < OWN_BLOOM_LEVELS; i++) {
+		[post->levels[i] release];
+		post->levels[i] = nil;
+	}
+}
+
+void mco_post_release(Own *w) {
+	OwnPost *post = w->post;
+	if (!post) return;
+	ownPostReleaseTextures(post);
+	[post->composite release];
+	[post->grade release];
+	[post->compositeFog release];
+	[post->compositeClouds release];
+	[post->cloudField release];
+	[post->sky release];
+	[post->prefilter release];
+	[post->compositeFogRays release];
+	[post->compositeCloudsRays release];
+	[post->down release];
+	[post->up release];
+	[post->pass release];
+	free(post);
+	w->post = NULL;
+}
+
+static id<MTLRenderPipelineState> ownPostPipeline(Own *w, MTLRenderPipelineDescriptor *pipeline,
+	NSString *fragment, MTLPixelFormat format, bool upsample, MTLFunctionConstantValues *constants) {
+	NSError *error = nil;
+	id<MTLFunction> stage = constants
+		? [w->library newFunctionWithName:fragment constantValues:constants error:&error]
+		: [w->library newFunctionWithName:fragment];
+	pipeline.label = fragment;
+	pipeline.fragmentFunction = stage;
+	[stage release];
+	pipeline.colorAttachments[0].pixelFormat = format;
+	pipeline.colorAttachments[0].blendingEnabled = upsample;
+	pipeline.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+	pipeline.colorAttachments[0].destinationRGBBlendFactor = upsample ? MTLBlendFactorSourceAlpha : MTLBlendFactorZero;
+	id<MTLRenderPipelineState> state = stage ? [w->ctx->device newRenderPipelineStateWithDescriptor:pipeline error:&error] : nil;
+	if (!state || error) fprintf(stderr, "mcopt-own %s: %s\n", fragment.UTF8String, error ? error.localizedDescription.UTF8String : "missing Metal function");
+	return state;
+}
+
+static id<MTLTexture> ownPostTexture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height,
+	MTLTextureUsage usage, NSString *label) {
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+		width:width height:height mipmapped:NO];
+	desc.storageMode = MTLStorageModePrivate;
+	desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+	desc.usage = usage;
+	id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+	texture.label = label;
+	return texture;
+}
+
+uint64_t mco_post_prepare(Own *w, id<MTLTexture> target, int flags) {
+	bool bloom = (flags & 1) != 0;
+	bool clouds = (flags & 2) != 0;
+	bool godrays = (flags & 4) != 0;
+	@autoreleasepool {
+		MTLPixelFormat format = target.pixelFormat;
+		if (w->post && w->post->format != format) mco_post_release(w);
+		if (target.textureType != MTLTextureType2D || target.sampleCount != 1 || target.storageMode == MTLStorageModeMemoryless
+			|| target.width == 0 || target.height == 0) {
+			mco_post_release(w);
+			return 0;
+		}
+		if (!w->post) {
+			OwnPost *post = w->post = calloc(1, sizeof(OwnPost));
+			if (!post) return 0;
+			post->format = format;
+			post->pass = [[MTLRenderPassDescriptor alloc] init];
+			post->pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			MTLRenderPipelineDescriptor *pipeline = [[MTLRenderPipelineDescriptor new] autorelease];
+			id<MTLFunction> vertex = [w->library newFunctionWithName:@"own_post_vs"];
+			pipeline.vertexFunction = vertex;
+			[vertex release];
+			MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+			bool enabled = bloom != 0;
+			[constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:40];
+			bool cloudDeck = false;
+			[constants setConstantValue:&cloudDeck type:MTLDataTypeBool atIndex:41];
+			[constants setConstantValue:&cloudDeck type:MTLDataTypeBool atIndex:42];
+			[constants setConstantValue:&cloudDeck type:MTLDataTypeBool atIndex:43];
+			post->composite = ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants);
+			[constants setConstantValue:&cloudDeck type:MTLDataTypeBool atIndex:40];
+			post->grade = enabled ? ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants) : [post->composite retain];
+			[constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:40];
+			bool atmosphere = true;
+			[constants setConstantValue:&atmosphere type:MTLDataTypeBool atIndex:42];
+			post->compositeFog = ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants);
+			if (clouds) {
+				[constants setConstantValue:&clouds type:MTLDataTypeBool atIndex:41];
+				post->compositeClouds = ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants);
+			}
+			if (godrays) {
+				[constants setConstantValue:&godrays type:MTLDataTypeBool atIndex:43];
+				[constants setConstantValue:&cloudDeck type:MTLDataTypeBool atIndex:41];
+				post->compositeFogRays = ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants);
+				if (clouds) {
+					[constants setConstantValue:&clouds type:MTLDataTypeBool atIndex:41];
+					post->compositeCloudsRays = ownPostPipeline(w, pipeline, @"own_post_composite", format, false, constants);
+				}
+			}
+			if (enabled) {
+				MTLPixelFormat bloomFormat = MTLPixelFormatRG11B10Float;
+				if (clouds) post->cloudField = ownPostPipeline(w, pipeline, @"own_post_cloud_field", bloomFormat, false, nil);
+				post->prefilter = ownPostPipeline(w, pipeline, @"own_post_prefilter", bloomFormat, false, nil);
+				post->down = ownPostPipeline(w, pipeline, @"own_post_down", bloomFormat, false, nil);
+				post->up = ownPostPipeline(w, pipeline, @"own_post_up", bloomFormat, true, nil);
+			}
+			MTLFunctionConstantValues *skyConstants = [[MTLFunctionConstantValues new] autorelease];
+			[skyConstants setConstantValue:&clouds type:MTLDataTypeBool atIndex:41];
+			id<MTLFunction> sky = [w->library newFunctionWithName:@"own_post_sky" constantValues:skyConstants error:NULL];
+			id<MTLFunction> skyVertex = [w->library newFunctionWithName:@"own_post_sky_vs"];
+			pipeline.vertexFunction = skyVertex;
+			[skyVertex release];
+			pipeline.fragmentFunction = sky;
+			pipeline.label = @"own_post_sky";
+			pipeline.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+			MTLRenderPipelineColorAttachmentDescriptor *color = pipeline.colorAttachments[0];
+			color.pixelFormat = format;
+			color.blendingEnabled = YES;
+			color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+			color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+			color.sourceAlphaBlendFactor = MTLBlendFactorZero;
+			color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+			NSError *skyError = nil;
+			post->sky = sky && skyVertex ? [w->ctx->device newRenderPipelineStateWithDescriptor:pipeline error:&skyError] : nil;
+			[sky release];
+			if (!post->sky) fprintf(stderr, "mcopt-own sky pipeline: %s\n",
+				skyError ? skyError.localizedDescription.UTF8String : "missing Metal function");
+			if (!post->sky || !post->composite || !post->grade || !post->compositeFog || (clouds && (!post->compositeClouds || (enabled && !post->cloudField))) || (enabled && (!post->prefilter || !post->down || !post->up))) {
+				mco_post_release(w);
+				return 0;
+			}
+		}
+
+		OwnPost *post = w->post;
+		// The command buffer retains the old textures until execution completes. No extra drains on resize.
+		ownPostReleaseTextures(post);
+		NSUInteger width = target.width, height = target.height;
+		post->world = ownPostTexture(w->ctx->device, format, width, height, MTLTextureUsageShaderRead, @"Ferrivoxel world snapshot");
+		uint64_t worldBytes = post->world.allocatedSize, bloomBytes = 0;
+		if (!post->world) return 0;
+		if (bloom) {
+			width = (width + 3) / 4;
+			height = (height + 3) / 4;
+			for (int i = 0; i < OWN_BLOOM_LEVELS; i++) {
+				post->levels[i] = ownPostTexture(w->ctx->device, MTLPixelFormatRG11B10Float, width, height,
+					MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"Ferrivoxel bloom");
+				if (!post->levels[i]) {
+					ownPostReleaseTextures(post);
+					return 0;
+				}
+				bloomBytes += post->levels[i].allocatedSize;
+				width = (width + 1) / 2;
+				height = (height + 1) / 2;
+			}
+		}
+		printf("mcopt-own post: %lux%lu worldBytes=%llu bloomBytes=%llu postMiB=%.3f\n",
+			(unsigned long) target.width, (unsigned long) target.height, (unsigned long long) worldBytes,
+			(unsigned long long) bloomBytes, (worldBytes + bloomBytes) / 1048576.0);
+		return worldBytes + bloomBytes;
+	}
+}
+
+int mco_post_sky(Own *w, Enc *enc, const void *frame, id<MTLTexture> atlas, id<MTLSamplerState> sampler) {
+	// The vanilla sky pass is still open. Its star draw binds a new pipeline after this draw.
+	id<MTLRenderCommandEncoder> render = enc->render;
+	if (!w->post || !render || enc->colorCount != 1 || enc->colors[0].pixelFormat != w->post->format
+		|| enc->depth.pixelFormat != MTLPixelFormatDepth32Float) return 0;
+	[render setRenderPipelineState:w->post->sky];
+	[render setDepthStencilState:w->depthEqual];
+	[render setDepthBias:0 slopeScale:0 clamp:0];
+	[render setCullMode:MTLCullModeNone];
+	[render setVertexBytes:frame length:160 atIndex:0];
+	[render setFragmentBytes:frame length:160 atIndex:0];
+	[render setFragmentTexture:atlas atIndex:0];
+	[render setFragmentSamplerState:sampler atIndex:0];
+	[render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	return 1;
+}
+
+static id<MTLRenderCommandEncoder> ownPostPass(OwnPost *post, id<MTLCommandBuffer> cmd, id<MTLTexture> output,
+	id<MTLRenderPipelineState> pipeline, bool load) {
+	MTLRenderPassColorAttachmentDescriptor *color = post->pass.colorAttachments[0];
+	color.texture = output;
+	color.loadAction = load ? MTLLoadActionLoad : MTLLoadActionDontCare;
+	id<MTLRenderCommandEncoder> render = [cmd renderCommandEncoderWithDescriptor:post->pass];
+	color.texture = nil;
+	render.label = pipeline.label;
+	[render setRenderPipelineState:pipeline];
+	return render;
+}
+
+static void ownPostFilter(OwnPost *post, id<MTLCommandBuffer> cmd, id<MTLTexture> input, id<MTLTexture> output,
+	id<MTLRenderPipelineState> pipeline, bool load) {
+	id<MTLRenderCommandEncoder> render = ownPostPass(post, cmd, output, pipeline, load);
+	[render setFragmentTexture:input atIndex:0];
+	[render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[render endEncoding];
+}
+
+int mco_post_composite(Own *w, Enc *enc, id<MTLTexture> target, id<MTLTexture> depth, const void *cloudFrame,
+	float day, float seconds, int flags) {
+	OwnPost *post = w->post;
+	if (!post || !post->world || target.width != post->world.width || target.height != post->world.height
+		|| target.pixelFormat != post->format) return 0;
+	bool gradeOnly = (flags & 128) != 0;
+	bool clouds = (flags & 2) && post->compositeClouds;
+	bool atmosphere = (flags & 4) && post->compositeFog;
+	bool useDepth = (clouds || atmosphere) && cloudFrame && depth && depth.pixelFormat == MTLPixelFormatDepth32Float
+		&& depth.textureType == MTLTextureType2D && depth.storageMode != MTLStorageModeMemoryless
+		&& (depth.usage & MTLTextureUsageShaderRead) && depth.width == target.width && depth.height == target.height;
+	if (cloudFrame && !useDepth) return 0;
+	@autoreleasepool {
+		// The blit ends the cached world render encoder. mc_frame_cmd ends the blit, keeping this frame's command buffer.
+		id<MTLBlitCommandEncoder> blit = mc_blit(enc);
+		[blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			sourceSize:MTLSizeMake(target.width, target.height, 1) toTexture:post->world
+			destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+		id<MTLCommandBuffer> cmd = mc_frame_cmd(enc);
+		bool bloom = post->levels[0] && !gradeOnly;
+		if (bloom) {
+			uint32_t dimension = ((uint32_t) flags >> 3) & 3u;
+			id<MTLRenderCommandEncoder> prefilter = ownPostPass(post, cmd, post->levels[0], post->prefilter, false);
+			[prefilter setFragmentTexture:post->world atIndex:0];
+			[prefilter setFragmentBytes:&dimension length:sizeof(dimension) atIndex:0];
+			[prefilter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[prefilter endEncoding];
+			for (int i = 1; i < OWN_BLOOM_LEVELS; i++) {
+				ownPostFilter(post, cmd, post->levels[i - 1], post->levels[i], post->down, false);
+			}
+			for (int i = OWN_BLOOM_LEVELS - 1; i > 0; i--) {
+				ownPostFilter(post, cmd, post->levels[i], post->levels[i - 1], post->up, true);
+			}
+		}
+		bool reuseBloom = clouds && post->cloudField && post->levels[1];
+		if (reuseBloom) {
+			// The final bloom resolve only reads level 0 after upsampling.
+			id<MTLRenderCommandEncoder> field = ownPostPass(post, cmd, post->levels[1], post->cloudField, false);
+			[field setFragmentBytes:cloudFrame length:112 atIndex:1];
+			[field drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[field endEncoding];
+		}
+		id<MTLRenderPipelineState> pipeline = gradeOnly ? post->grade : clouds ? post->compositeClouds : atmosphere ? post->compositeFog : post->composite;
+		id<MTLRenderPipelineState> shaftPipeline = clouds ? post->compositeCloudsRays : post->compositeFogRays;
+		bool rays = (flags & 32) && useDepth && shaftPipeline;
+		if (rays) pipeline = shaftPipeline;
+		id<MTLRenderCommandEncoder> render = ownPostPass(post, cmd, target, pipeline, false);
+		if (useDepth) {
+			[render setFragmentBytes:cloudFrame length:112 atIndex:1];
+			[render setFragmentTexture:depth atIndex:2];
+			if (reuseBloom) [render setFragmentTexture:post->levels[1] atIndex:3];
+			if (rays) [render setFragmentBytes:(const char *) cloudFrame + 112 length:16 atIndex:2];
+		}
+		float frame[4] = {day, seconds, (flags & 64) ? 2.0f : (flags & 1) ? 1.0f : 0.0f, (float) ((flags >> 3) & 3)};
+		[render setFragmentBytes:frame length:sizeof(frame) atIndex:0];
+		[render setFragmentTexture:post->world atIndex:0];
+		if (bloom) [render setFragmentTexture:post->levels[0] atIndex:1];
+		[render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[render endEncoding];
+		return (bloom ? 2 * OWN_BLOOM_LEVELS : 1) + (reuseBloom ? 1 : 0);
+	}
+}
+
+void mco_water_depth_release(Own *w) {
+	[w->opaqueDepth release];
+	w->opaqueDepth = nil;
+	[w->reflectionPrivate release];
+	w->reflectionPrivate = nil;
+	w->reflectionSource = nil;
+}
+
+// A candidate has compiled the library but has never encoded a frame.
+static void ownDelete(Own *w) {
+	id owned[] = {
+		w->library, w->functions, w->reset, w->cull, w->finish, w->clearVis, w->hiz0, w->hizn, w->occ, w->finishB,
+		w->qReset, w->qSize, w->qA, w->qB, w->qFinish, w->clearWords, w->hizTile, w->hizPad,
+		w->soClear, w->soRaster, w->soMip0, w->soFill, w->qStat, w->qrecVerify, w->qPre, w->cullR,
+		w->qBu, w->qSize2, w->qBq, w->qBf, w->hizTop, w->hizTileG,
+		w->vsQuads, w->fsAlpha, w->vsTranslucent, w->fsSolid, w->fsCutout, w->fsFlat,
+		w->fsTranslucent, w->fsSolidLevel, w->fsCutoutLevel, w->depth, w->depthEqual, w->quadIdx, w->depthGreater,
+		w->quadIdxG, w->shadowSolid, w->shadowCutout, w->shadowDepth, w->shadowCompare, w->shadowPass,
+	};
+	for (size_t i = 0; i < sizeof owned / sizeof *owned; ++i) [owned[i] release];
+	for (int i = 0; i < 3; ++i) [w->vsModes[i] release];
+	free(w);
+}
+
+uint64_t mco_shader_texture_bytes(Own *w) {
+	uint64_t bytes = w->shadowMap.allocatedSize + w->opaqueDepth.allocatedSize + w->reflectionPrivate.allocatedSize;
+	if (w->post) {
+		bytes += w->post->world.allocatedSize;
+		for (int i = 0; i < OWN_BLOOM_LEVELS; ++i) bytes += w->post->levels[i].allocatedSize;
+	}
+	return bytes;
+}
+
+// Only terrain draw, shadow and post stages depend on the shader defines. Keep culling,
+// its persistent buffers, and the handle used by the Java geometry helpers.
+void mco_replace(Own *running, Own *candidate) {
+#define SWAP_STAGE(field) do { __typeof__(running->field) old = running->field; running->field = candidate->field; candidate->field = old; } while (0)
+	SWAP_STAGE(library);
+	SWAP_STAGE(functions);
+	SWAP_STAGE(vs);
+	SWAP_STAGE(vsQuads);
+	SWAP_STAGE(vsTranslucent);
+	for (int i = 0; i < 3; ++i) SWAP_STAGE(vsModes[i]);
+	SWAP_STAGE(fsAlpha);
+	SWAP_STAGE(fsSolid);
+	SWAP_STAGE(fsCutout);
+	SWAP_STAGE(fsFlat);
+	SWAP_STAGE(fsTranslucent);
+	SWAP_STAGE(fsSolidLevel);
+	SWAP_STAGE(fsCutoutLevel);
+	SWAP_STAGE(shadowSolid);
+	SWAP_STAGE(shadowCutout);
+	SWAP_STAGE(shadowDepth);
+	SWAP_STAGE(shadowCompare);
+	SWAP_STAGE(shadowPass);
+#undef SWAP_STAGE
+	running->ssr = candidate->ssr;
+	for (int i = 0; i < running->layoutCount; ++i) [running->layouts[i].pso release];
+	running->layoutCount = 0;
+	running->lastPso = nil;
+	ownDelete(candidate);
+}
+
+// The pass is already open with its depth loaded. Split it once before either translucent batch.
+int mco_water_depth_copy(Own *w, Enc *enc, float ndcMin, float ndcMax, int reflect) {
+	w->reflectionSource = nil;
+	id<MTLTexture> source = enc->depth;
+	if (!enc->render || enc->dead || !source || source.pixelFormat != MTLPixelFormatDepth32Float || source.sampleCount != 1
+		|| source.storageMode == MTLStorageModeMemoryless || source.textureType != MTLTextureType2D) return 0;
+	for (int i = 0; i < enc->colorCount; i++) {
+		if (enc->colors[i] && enc->colors[i].storageMode == MTLStorageModeMemoryless) return 0;
+	}
+	NSUInteger width = source.width, height = source.height;
+	if (w->opaqueDepth.width != width || w->opaqueDepth.height != height) {
+		mco_water_depth_release(w);  // Submitted command buffers retain their own references.
+		@autoreleasepool {
+			MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+				width:width height:height mipmapped:NO];
+			d.usage = MTLTextureUsageShaderRead;
+			d.storageMode = MTLStorageModePrivate;
+			d.hazardTrackingMode = MTLHazardTrackingModeTracked;
+			w->opaqueDepth = [w->ctx->device newTextureWithDescriptor:d];
+			if (!w->opaqueDepth) return 0;
+			w->opaqueDepth.label = @"Ferrivoxel opaqueDepth";
+			printf("mcopt-own shader: opaque depth snapshot %lux%lu, %zu bytes\n",
+				(unsigned long) width, (unsigned long) height, w->opaqueDepth.allocatedSize);
+		}
+	}
+	id<MTLTexture> color = enc->colorCount == 1 ? enc->colors[0] : nil;
+	if (reflect && color && color.width == width && color.height == height && color.sampleCount == 1
+		&& color.textureType == MTLTextureType2D && color.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+		id<MTLTexture> scratch = w->post ? w->post->world : nil;
+		if (scratch.width == width && scratch.height == height && scratch.pixelFormat == color.pixelFormat) {
+			w->reflectionSource = scratch;
+		} else {
+			if (w->reflectionPrivate.width != width || w->reflectionPrivate.height != height) {
+				[w->reflectionPrivate release];
+				@autoreleasepool {
+					w->reflectionPrivate = ownPostTexture(w->ctx->device, color.pixelFormat, width, height,
+						MTLTextureUsageShaderRead, @"Ferrivoxel SSR scratch");
+					printf("mcopt-own SSR scratch: %zu bytes (post snapshot unavailable)\n", w->reflectionPrivate.allocatedSize);
+				}
+			}
+			w->reflectionSource = w->reflectionPrivate;
+		}
+	}
+	// SSR rays can cross any row. Keep the existing tight row copy when only water thickness uses depth.
+	if (w->reflectionSource) { ndcMin = -1; ndcMax = 1; }
+	// Own terrain flips vertex Y. Metal's viewport flips it back, so NDC -1 maps to row zero.
+
+	int first = MAX(0, (int) floorf((ndcMin * 0.5f + 0.5f) * enc->height) - 2);
+	int end = MIN((int) height, (int) ceilf((ndcMax * 0.5f + 0.5f) * enc->height) + 2);
+	if (end <= first) return 0;
+	id<MTLBlitCommandEncoder> blit = mc_blit(enc);
+	MTLOrigin origin = MTLOriginMake(0, (NSUInteger) first, 0);
+	[blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:origin
+		sourceSize:MTLSizeMake(width, (NSUInteger) (end - first), 1) toTexture:w->opaqueDepth destinationSlice:0 destinationLevel:0
+		destinationOrigin:origin];
+	if (w->reflectionSource) {
+		[blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			sourceSize:MTLSizeMake(width, height, 1) toTexture:w->reflectionSource
+			destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+	}
+	mc_render_resume_after_blit(enc);
+	return w->reflectionSource ? 2 : 1;
+}
+
 // The lit entry point binds the optional suffix and uses the same geometry and culling path.
 int mco_draw_lit(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, id<MTLBuffer> arena, id<MTLBuffer> sections, id<MTLBuffer> recs,
 	id<MTLBuffer> lists, id<MTLBuffer> args, int64_t argsOffset, const int64_t *u, id<MTLTexture> atlas, id<MTLSamplerState> atlasSampler, id<MTLTexture> light,
 	id<MTLSamplerState> lightSampler, id<MTLBuffer> indices, char *err, int errCap) {
-	enum { DrawFrameBytes = 80, LightingBytes = 48 };
-	if (frameLength != DrawFrameBytes + LightingBytes) {
+	enum { DrawFrameBytes = 80, LightingBytes = 64, ShadowBytes = 80,
+		ShadowOffset = DrawFrameBytes + LightingBytes, FullFrameBytes = ShadowOffset + ShadowBytes };
+	if (frameLength != ShadowOffset && frameLength != FullFrameBytes) {
 		snprintf(err, errCap, "unexpected native terrain draw frame size: %d", frameLength);
 		return -1;
 	}
 	[enc->render setFragmentBytes:(const char *) frame + DrawFrameBytes length:LightingBytes atIndex:20];
+	if (frameLength == FullFrameBytes) {
+		[enc->render setFragmentBytes:(const char *) frame + ShadowOffset length:ShadowBytes atIndex:25];
+		[enc->render setFragmentTexture:w->shadowMap atIndex:19];
+		[enc->render setFragmentSamplerState:w->shadowCompare atIndex:13];
+	}
+	if ((cutout & 15) == 3) {
+		[enc->render setFragmentTexture:w->opaqueDepth atIndex:18];
+		if (w->ssr) {
+			uint32_t valid = w->reflectionSource ? 1 : 0;
+			[enc->render setFragmentBytes:&valid length:sizeof(valid) atIndex:26];
+			[enc->render setFragmentTexture:w->reflectionSource ?: atlas atIndex:20];
+		}
+		[enc->render setFragmentBuffer:(id<MTLBuffer>) (void *) u[0] offset:(NSUInteger) u[1] atIndex:21];
+	}
 	return mco_draw(w, enc, cutout, frame, DrawFrameBytes, arena, sections, recs, lists, args, argsOffset, u,
 		atlas, atlasSampler, light, lightSampler, indices, err, errCap);
 }

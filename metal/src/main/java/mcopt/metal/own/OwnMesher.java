@@ -30,6 +30,11 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoublePlantBlock;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.material.FluidState;
 import org.jspecify.annotations.Nullable;
 
@@ -141,6 +146,7 @@ public final class OwnMesher {
 	static void mesh(boolean ambientOcclusion, boolean cutoutLeaves, BlockStateModelSet blockModelSet, FluidStateModelSet fluidModelSet,
 		BlockColors blockColors, SectionPos sectionPos, RenderSectionRegion region, SectionBufferBuilderPack builders, SectionCompiler.Results results,
 		OwnQuads quads, @Nullable Map<ChunkSectionLayer, BufferBuilder> startedLayers) {
+		OwnTerrain.Shader shader = OwnTerrain.meshShader();
 		BlockPos minPos = sectionPos.origin();
 		VisGraph visGraph = OwnVisGraph.ON ? null : new VisGraph();
 		OwnVisGraph ownVis = OwnVisGraph.ON ? OwnVisGraph.get() : null;
@@ -183,7 +189,12 @@ public final class OwnMesher {
 						if (blockEntity != null) results.blockEntities.add(blockEntity);
 					}
 					FluidState fluidState = blockState.getFluidState();
-					if (!fluidState.isEmpty()) fluidRenderer.tesselate(level, pos, fluidOutput, blockState, fluidState);
+					if (!fluidState.isEmpty()) {
+						if (shader.enabled()) quads.lavaFluid = fluidState.is(FluidTags.LAVA);
+						fluidRenderer.tesselate(level, pos, fluidOutput, blockState, fluidState);
+					}
+					if (shader.foliageTags()) quads.windKind = windKind(blockState);
+					if (shader.enabled()) quads.lightingMaterial = lightingMaterial(blockState, shader.wetness());
 					if (blockState.getRenderShape() == RenderShape.MODEL && api != null) {
 						// vanilla's region, not OwnRegion: Fabric API extends RenderSectionRegion (block entity render data, biomes) for FRAPI models
 						api.block(SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), region, pos,
@@ -219,6 +230,32 @@ public final class OwnMesher {
 			cache[0] = c = builder;
 		}
 		return c;
+	}
+
+	private static int lightingMaterial(BlockState state, boolean wetness) {
+		if (state.getLightEmission() == 0) {
+			if (wetness && (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)
+				|| (state.is(BlockTags.DIRT) && !state.is(Blocks.DIRT_PATH)))) return OwnTerrain.POROUS_SURFACE;
+			return 0;
+		}
+		if (state.is(Blocks.SOUL_LANTERN) || state.is(Blocks.SOUL_TORCH) || state.is(Blocks.SOUL_WALL_TORCH)
+			|| state.is(Blocks.SEA_LANTERN) || state.is(Blocks.SOUL_CAMPFIRE)) return OwnTerrain.CYAN_EMITTER;
+		if (state.is(Blocks.END_ROD)) return OwnTerrain.IVORY_EMITTER;
+		if (state.is(Blocks.LANTERN) || state.is(Blocks.TORCH) || state.is(Blocks.WALL_TORCH)
+			|| state.is(Blocks.GLOWSTONE) || state.is(Blocks.SHROOMLIGHT) || state.is(Blocks.CAMPFIRE)
+			|| state.is(Blocks.JACK_O_LANTERN) || state.is(Blocks.REDSTONE_LAMP) || state.is(Blocks.MAGMA_BLOCK)) {
+			return OwnTerrain.WARM_EMITTER;
+		}
+		return 0;
+	}
+
+	private static int windKind(BlockState state) {
+		if (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)) return 2;
+		if (state.is(Blocks.TALL_GRASS) || state.is(Blocks.LARGE_FERN)) {
+			return state.getValue(DoublePlantBlock.HALF) == DoubleBlockHalf.UPPER ? 4 : 1;
+		}
+		if (state.is(Blocks.SHORT_GRASS) || state.is(Blocks.FERN) || state.is(BlockTags.SMALL_FLOWERS)) return 3;
+		return state.is(BlockTags.CROPS) ? 1 : 0;
 	}
 
 	/** Verify mode's sink for translucent fluid vertices (vanilla's own compile has them already). */

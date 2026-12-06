@@ -32,6 +32,9 @@ public final class OwnMixinPlugin implements IMixinConfigPlugin {
 	@Override
 	public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
 		if (mixinClassName.endsWith(".OwnAnimFlushMixin") || mixinClassName.endsWith(".OwnAnimFlushFrameMixin")) return ENABLED && Boolean.getBoolean("mcopt.own.int.animOnePass");
+		// Settings are accessible even when a startup renderer flag needs changing.
+		if (mixinClassName.endsWith(".FerrivoxelVideoSettingsMixin")) return true;
+		// Shader mixins stay installed so their guarded hooks can be enabled after launch.
 		if (mixinClassName.endsWith(".OwnAtlasWriteMixin")) return ENABLED && Boolean.getBoolean("mcopt.own.int.atlasWrite");
 		if (mixinClassName.endsWith(".OwnAnimCopyMixin")) return ENABLED && (Boolean.getBoolean("mcopt.own.int.animCopy") || Integer.getInteger("mcopt.own.int.animHash", 0) > 0 || Integer.getInteger("mcopt.own.int.animVerify", 0) > 0 || Integer.getInteger("mcopt.own.int.animVerifyCopy", 0) > 0 || Boolean.getBoolean("mcopt.own.int.animOnePass"));
 		if (mixinClassName.endsWith(".FrameLogNoAnimMixin")) return ENABLED && Boolean.getBoolean("mcopt.own.int.noAnim");  // (measurement only, not exact)

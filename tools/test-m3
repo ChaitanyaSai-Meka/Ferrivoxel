@@ -7,3 +7,5 @@ java -cp build/m3-tests mcopt.metal.own.OwnArenaGrowthTest
 java -cp build/m3-tests mcopt.metal.own.OwnPrimitivesTest
 javac -d build/m3-tests metal/src/main/java/mcopt/metal/PlatformRequirements.java metal/src/test/java/mcopt/metal/PlatformRequirementsTest.java
 java -cp build/m3-tests mcopt.metal.PlatformRequirementsTest
+javac -d build/m3-tests metal/src/main/java/mcopt/metal/ShaderPreset.java metal/src/main/java/mcopt/metal/ShaderSettings.java metal/src/test/java/mcopt/metal/ShaderPresetTest.java
+java -cp build/m3-tests mcopt.metal.ShaderPresetTest

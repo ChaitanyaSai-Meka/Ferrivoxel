@@ -7,7 +7,13 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import mcopt.metal.own.OwnSeam;
 import mcopt.metal.own.OwnTerrain;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import com.mojang.blaze3d.vertex.PoseStack;
+import org.spongepowered.asm.mixin.Unique;
+import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
@@ -36,11 +42,38 @@ abstract class OwnLevelRendererMixin {
 	private OptionsRenderState optionsRenderState;
 	@Shadow
 	private @Nullable ViewArea viewArea;
+	@Shadow
+	private GpuSampler chunkLayerSampler;
+
+	@Unique private boolean ferrivoxel$nearbyShadowEntity;
+
+	@Inject(method = "submitEntities", at = @At("HEAD"))
+	private void ferrivoxel$shadowEntityRange(PoseStack pose, LevelRenderState level, SubmitNodeCollector submits, CallbackInfo ci) {
+		if (!OwnTerrain.entityShadowsEnabled()) return;
+		OwnTerrain own = OwnTerrain.get();
+		this.ferrivoxel$nearbyShadowEntity = own != null && own.hasNearbyShadowEntity(level);
+	}
+
+	@Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/renderpearl/api/commands/CommandEncoder;createRenderPass(Ljava/util/function/Supplier;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Ljava/util/Optional;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Ljava/util/OptionalDouble;)Lcom/mojang/renderpearl/api/commands/RenderPass;"))
+	private void ferrivoxel$shadowBeforeMainPass(GpuBufferSlice fog, boolean outline, ChunkSectionsToRender sections,
+		FeatureRenderDispatcher.PreparedFrame features, boolean translucent, boolean entities, CallbackInfo ci) {
+		if (!OwnTerrain.shadowsEnabled() || this.viewArea == null || this.levelRenderState.renderWireframeTerrain) return;
+		OwnTerrain own = OwnTerrain.get();
+		if (own != null) {
+			GpuTextureView atlas = Minecraft.getInstance().getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+			own.prepareShadow(this.levelRenderState.cameraRenderState, this.viewArea.getViewDistance(), atlas, this.chunkLayerSampler,
+				this.ferrivoxel$nearbyShadowEntity ? features : null);
+		}
+	}
 
 	@Inject(method = "render", at = @At("HEAD"))
 	private void mcopt$ownInit(GraphicsResourceAllocator resourceAllocator, boolean renderOutline, CameraRenderState cameraState, GpuBufferSlice terrainFog,
 		Vector4f fogColor, boolean shouldRenderSky, boolean consistentDepthRequired, CallbackInfo ci) {
-		OwnTerrain.init();
+		OwnTerrain own = OwnTerrain.init();
+		if (own != null) own.warnIfOitEnabled();
+		if (OwnTerrain.entityShadowsEnabled() && own != null) own.resetDirectionalEntityShadows();
+		if (OwnTerrain.postEnabled() && own != null) own.preparePost();
 	}
 
 	@Redirect(method = "executeSolid", at = @At(value = "INVOKE",

@@ -253,6 +253,21 @@ public final class MetalBridge {
 		return ((MetalEncoder) encoder).reapplyPipeline();
 	}
 
+	public static void recordOwnPost(int passes) {
+		if (FrameLog.ON) {
+			FrameLog.op(FrameLog.TEX_COPIES, 1);
+			FrameLog.op(FrameLog.PASSES, passes);
+		}
+	}
+
+	public static void recordOwnWaterCopies(int copies) {
+		if (FrameLog.ON) FrameLog.op(FrameLog.TEX_COPIES, copies);
+	}
+
+	public static void restoreOwnScissor(Object encoder) {
+		((MetalEncoder) encoder).restoreOwnScissor();
+	}
+
 	/**
 	 * The open render pass was split (its render encoder ended and reopened on the same attachments, mc_render_suspend /
 	 * mc_render_resume): bind all of the pass's state again. False when no pass is open.

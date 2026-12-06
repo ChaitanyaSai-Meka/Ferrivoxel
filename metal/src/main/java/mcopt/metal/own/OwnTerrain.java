@@ -1,6 +1,10 @@
 package mcopt.metal.own;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.logging.LogUtils;
+import net.minecraft.client.renderer.WeatherEffectRenderer;
+import net.minecraft.client.renderer.state.level.WeatherRenderState;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.textures.FilterMode;
@@ -20,10 +24,26 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import mcopt.metal.MetalBridge;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.MoonPhase;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.util.Util;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.material.FogType;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector4f;
@@ -213,9 +233,42 @@ public final class OwnTerrain {
 	/** Bytes of one quad in the arena. */
 	static final int ARENA_QUAD = COMPACT ? 64 : QUAD_BYTES;
 	private static final int CULL_FRAME_BYTES = 144, BUCKETS = 7;
-	static final boolean NATIVE_SHADER = Boolean.getBoolean("mcopt.own.shader");
-	private static final int LIGHTING_OFFSET = 80;
-	static final int DRAW_FRAME_BYTES = NATIVE_SHADER ? LIGHTING_OFFSET + 48 : LIGHTING_OFFSET;
+	// Vanilla block light uses 0..240. Reserve the upper compact byte values for emissive materials.
+	static final int POROUS_SURFACE = 251, WARM_EMITTER = 252, CYAN_EMITTER = 253, IVORY_EMITTER = 254, LAVA_LIGHT = 255;
+	private static final int SHADOW_OFFSET = 144, SHADOW_FRAME_BYTES = 80, LIGHTING_OFFSET = 80;
+
+	record Shader(boolean enabled, boolean waving, boolean ssr, boolean post, boolean clouds,
+		boolean bloom, boolean godrays, boolean wetness, boolean shadows, boolean foliageTags,
+		boolean entityShadows, int shadowRes, int shadowRange) {
+
+		private static Shader from(java.util.Map<String, String> settings) {
+			boolean enabled = on(settings, "shader");
+			boolean waving = enabled && OwnQrec.ON && on(settings, "waving");
+			boolean post = enabled && on(settings, "post");
+			boolean shadows = enabled && on(settings, "shadows");
+			return new Shader(enabled, waving, enabled && on(settings, "ssr"), post, post && on(settings, "clouds"),
+				post && on(settings, "bloom"), post && on(settings, "godrays"), enabled && on(settings, "wetness"),
+				shadows, (waving || shadows) && OwnQrec.ON, shadows && on(settings, "entityShadows"),
+				shadows ? Integer.parseInt(settings.get("shadowRes")) : 0, shadows ? Integer.parseInt(settings.get("shadowRange")) : 0);
+		}
+
+		private static boolean on(java.util.Map<String, String> settings, String key) {
+			return Boolean.parseBoolean(settings.get(key));
+		}
+	}
+
+	// Section workers only read the material-tag flags. Publish the complete set together.
+	private static volatile Shader shader = Shader.from(mcopt.metal.ShaderSettings.current());
+
+	public static boolean shaderEnabled() { return shader.enabled; }
+	public static boolean postEnabled() { return shader.post; }
+	public static boolean cloudsEnabled() { return shader.clouds; }
+	public static boolean shadowsEnabled() { return shader.shadows; }
+	public static boolean entityShadowsEnabled() { return shader.entityShadows; }
+	static Shader meshShader() { return shader; }
+	static int drawFrameBytes() {
+		return shader.shadows ? SHADOW_OFFSET + SHADOW_FRAME_BYTES : shader.enabled ? SHADOW_OFFSET : LIGHTING_OFFSET;
+	}
 
 	private static @Nullable OwnTerrain instance;
 	private static boolean failed;
@@ -460,11 +513,19 @@ public final class OwnTerrain {
 		}
 	}
 
+	private int postWidth, postHeight;
+	private GpuFormat postFormat;
+	private long postBytes;
+	private Matrix4f skyInverse;
+	private Vector4f sunClip;
+	private @Nullable Matrix4fc skyProjection;
+
 	private OwnTerrain(Object encoder) {
 		this.encoder = encoder;
 		this.ctx = MetalBridge.ctx(encoder);
 		this.enc = MetalBridge.enc(encoder);
-		this.own = OwnNative.create(this.ctx, (NATIVE_SHADER ? "#define OWN_NATIVE_SHADER 1\n" : "") + (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
+		this.own = OwnNative.create(this.ctx, shaderSource(shader), COMPACT, FAT, CPU_CLIP);
+		this.configureShaderScratch();
 		// -Dmcopt.own.hizTile=true: the per-quad path's pyramid in one tiled pass for its first five levels (padded to 32 texels)
 		applyNativeFlags();
 		// -Dmcopt.own.gputime=true: GPU timestamps of our compute encoders (cull, list build, pyramid + test), logged per 500 frames
@@ -500,7 +561,328 @@ public final class OwnTerrain {
 		this.growVis(recs);
 		this.pickRing();
 		for (int i = 0; i < FRAMES; i++) this.dirty[i] = new int[256];
-		System.out.println("mcopt-own: near terrain on (arena " + (long) this.arenaPhysicalUnits * ARENA_QUAD / (1 << 20) + " MB" + (COMPACT ? ", compact vertices" : "") + ")");
+		if (shader.post) this.preparePost();
+		System.out.println("mcopt-own: near terrain on (arena " + (long) this.arenaPhysicalUnits * ARENA_QUAD / (1 << 20) + " MB" + (COMPACT ? ", compact vertices" : "") + ", shader=" + (shader.enabled ? "on" : "off")
+			+ ", shadows=" + (shader.shadows ? "on" : "off") + ", post=" + (this.postBytes > 0 ? "on" : "off")
+			+ ", bloom=" + (this.postBytes > 0 && shader.bloom ? "on" : "off") + ", clouds=" + (this.postBytes > 0 && shader.clouds ? "on" : "off") + ", ssr=" + (shader.ssr ? "on" : "off") + ", postMiB=" + this.postBytes / 1048576.0 + ")");
+	}
+
+	private static String shaderSource(Shader settings) {
+		return (settings.enabled ? "#define OWN_NATIVE_SHADER 1\n" : "")
+			+ (settings.waving ? "#define OWN_WAVING 1\n" : "")
+			+ (settings.ssr ? "#define OWN_NATIVE_SSR 1\n" : "")
+			+ (settings.clouds ? "#define OWN_REFLECTION_CLOUDS 1\n" : "")
+			+ (settings.post ? "#define OWN_NATIVE_POST 1\n" : "")
+			+ (settings.wetness ? "#define OWN_WETNESS 1\n" : "")
+			+ (settings.entityShadows ? "#define OWN_ENTITY_SHADOWS 1\n" : "")
+			+ (settings.shadows ? "#define OWN_NATIVE_SHADOWS 1\n" : "")
+			+ (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "")
+			+ (OwnQrec.ON ? "#define OWN_QREC 1\n" : "")
+			+ (VCOUNT ? "#define OWN_VCOUNT 1\n" : "")
+			+ (TFLAT ? "#define OWN_TFLAT 1\n" : "")
+			+ (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "")
+			+ (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "")
+			+ resource("/mcopt/own/terrain.metal");
+	}
+
+	private void configureShaderScratch() {
+		this.skyInverse = shader.post ? new Matrix4f() : null;
+		this.weatherView = shader.post ? new Matrix4f() : null;
+		this.sunClip = shader.godrays ? new Vector4f() : null;
+		this.lightViewProj = shader.shadows ? new Matrix4f() : null;
+		this.shadowPlane = shader.shadows ? new Vector4f() : null;
+		this.entityShadowPass = shader.entityShadows ? new OwnEntityShadowPass() : null;
+		this.waterProjection = shader.enabled ? new Matrix4f() : null;
+		this.waterClip = shader.enabled ? new Matrix4f() : null;
+	}
+
+	public static boolean shaderReloadAvailable() {
+		return FLAG && !failed && MetalBridge.encoder(
+			((FrontendCommandEncoder) RenderSystem.getDevice().createCommandEncoder()).backend()) != null;
+	}
+
+	/** Between frames, compile first so a failed candidate leaves the running renderer intact. */
+	public static void applyShaderSettings(Minecraft minecraft, java.util.Map<String, String> settings) {
+		Shader previous = shader;
+		Shader next = Shader.from(settings);
+		if (next.equals(previous)) return;
+		OwnTerrain own = instance;
+		if (own == null) {
+			shader = next;
+			return;
+		}
+
+		long candidate = OwnNative.create(own.ctx, shaderSource(next), COMPACT, FAT, CPU_CLIP);
+		boolean rebuild = previous.enabled != next.enabled || previous.foliageTags != next.foliageTags
+			|| previous.wetness != next.wetness;
+		var level = minecraft.level;
+		MetalBridge.waitIdle(own.encoder);
+		own.releaseShaderResources();
+		OwnNative.replace(own.own, candidate);
+		shader = next;
+		own.configureShaderScratch();
+		if (rebuild && level != null) {
+			// The extractor resets section readiness before scheduling the vanilla geometry rebuild.
+			minecraft.levelExtractor.allChanged();
+			if (usesEndLighting(level)) minecraft.gameRenderer.setLevel(level);
+		}
+		System.out.println("mcopt-own shader reload: enabled=" + next.enabled + ", shadows=" + next.shadows
+			+ ", shadowRes=" + next.shadowRes + ", shadowRange=" + next.shadowRange + ", post=" + next.post
+			+ ", textureBytesAfterRelease=" + OwnNative.shaderTextureBytes(own.own));
+	}
+
+	/** Allocation and pipeline changes only on first use or when MainTarget changes size/format. */
+	public void preparePost() {
+		var color = Minecraft.getInstance().gameRenderer.mainRenderTarget().getColorTexture();
+		int width = color.getWidth(0);
+		int height = color.getHeight(0);
+		GpuFormat format = color.getFormat();
+		if (width == this.postWidth && height == this.postHeight && format == this.postFormat) return;
+		this.postWidth = width;
+		this.postHeight = height;
+		this.postFormat = format;
+		this.postBytes = OwnNative.preparePost(this.own, MetalBridge.textureHandle(color),
+			(shader.bloom ? 1 : 0) | (shader.clouds ? 2 : 0) | (shader.godrays ? 4 : 0));
+	}
+
+	public void setSkyProjection(Matrix4fc projection) {
+		this.skyProjection = projection;
+	}
+
+	// Shared with the Metal atmosphere and bloom uniforms. Zero keeps the existing world path.
+	private static final int NETHER_DIMENSION = 1, END_DIMENSION = 2;
+
+	private static int shaderDimension() {
+		var level = Minecraft.getInstance().level;
+		if (level == null) return 0;
+		var type = level.dimensionTypeRegistration();
+		if (level.dimension().equals(Level.NETHER) || type.is(BuiltinDimensionTypes.NETHER)) return NETHER_DIMENSION;
+		return usesEndLighting(level) ? END_DIMENSION : 0;
+	}
+
+	public static boolean usesEndLighting(ClientLevel level) {
+		return level.dimension().equals(Level.END) || level.dimensionTypeRegistration().is(BuiltinDimensionTypes.END);
+	}
+
+	private static boolean clearDimensionView(CameraRenderState camera) {
+		return camera.fogType == FogType.NONE && !camera.entityRenderState.doesMobEffectBlockSky;
+	}
+
+	public boolean hasPostSky(LevelRenderState level) {
+		return this.postBytes > 0 && this.skyProjection != null
+			&& level.skyRenderState.skybox == DimensionType.Skybox.OVERWORLD
+			&& level.cameraRenderState.fogType == FogType.NONE;
+	}
+
+	/** True when the procedural pass replaced the vanilla celestial geometry. */
+	private static final Identifier SUN_SPRITE = Identifier.withDefaultNamespace("sun");
+	private static final class MoonSprites {
+		private static final Identifier[] IDS = new Identifier[MoonPhase.values().length];
+		static {
+			for (MoonPhase phase : MoonPhase.values()) {
+				IDS[phase.index()] = Identifier.withDefaultNamespace("moon/" + phase.getSerializedName());
+			}
+		}
+	}
+
+	private static void spriteBounds(long dst, TextureAtlasSprite sprite) {
+		MemoryUtil.memPutFloat(dst, sprite.getU0());
+		MemoryUtil.memPutFloat(dst + 4, sprite.getV0());
+		MemoryUtil.memPutFloat(dst + 8, sprite.getU1());
+		MemoryUtil.memPutFloat(dst + 12, sprite.getV1());
+	}
+
+	public boolean drawSky(LevelRenderState level, TextureAtlas atlas) {
+		if (!this.hasPostSky(level)) return false;
+		var camera = level.cameraRenderState;
+		var sky = level.skyRenderState;
+		// Rotation-only view reconstructs a world direction without precision loss far from spawn.
+		this.skyInverse.set(this.skyProjection).mul(camera.viewRotationMatrix).invert();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long frame = stack.nmalloc(16, 160);
+			this.skyInverse.getToAddress(frame);
+			float altitude = (float) Math.cos(sky.sunAngle);
+			float day = Math.clamp((altitude + 0.12f) / 0.32f, 0f, 1f);
+			MemoryUtil.memPutFloat(frame + 64, (float) -Math.sin(sky.sunAngle));
+			MemoryUtil.memPutFloat(frame + 68, altitude);
+			MemoryUtil.memPutFloat(frame + 72, 0f);
+			MemoryUtil.memPutFloat(frame + 76, day);
+			MemoryUtil.memPutFloat(frame + 80, (float) -Math.sin(sky.moonAngle));
+			MemoryUtil.memPutFloat(frame + 84, (float) Math.cos(sky.moonAngle));
+			MemoryUtil.memPutFloat(frame + 88, 0f);
+			MemoryUtil.memPutFloat(frame + 92, sky.rainBrightness);
+			MemoryUtil.memPutFloat(frame + 96, (float) (camera.pos.x % 4096));
+			MemoryUtil.memPutFloat(frame + 100, (float) camera.pos.y);
+			MemoryUtil.memPutFloat(frame + 104, (float) (camera.pos.z % 4096));
+			MemoryUtil.memPutFloat(frame + 108, (Math.floorMod(level.gameTime, 81920) + level.worldPartialTicks) / 20f);
+			MemoryUtil.memPutFloat(frame + 112, level.cloudHeight);
+			MemoryUtil.memPutFloat(frame + 116, sky.starBrightness);
+			MemoryUtil.memPutFloat(frame + 120, thunderLevel(level.worldPartialTicks));
+			MemoryUtil.memPutFloat(frame + 124, 0f);
+			spriteBounds(frame + 128, atlas.getSprite(SUN_SPRITE));
+			spriteBounds(frame + 144, atlas.getSprite(MoonSprites.IDS[sky.moonPhase.index()]));
+			return OwnNative.drawSky(this.own, this.enc, frame,
+				MetalBridge.viewHandle(atlas.getTextureView()), MetalBridge.samplerHandle(atlas.getSampler()));
+		}
+	}
+
+	private static float thunderLevel(float partialTick) {
+		var world = Minecraft.getInstance().level;
+		return world == null ? 0f : Math.clamp(world.getThunderLevel(partialTick), 0f, 1f);
+	}
+
+	private boolean earlyCompositeDone;
+	private boolean gradeAfterWeather;
+	private static boolean oitWarningLogged;
+	private Matrix4f weatherView;
+	private @Nullable GpuBufferSlice weatherFog;
+	private @Nullable WeatherEffectRenderer deferredWeather;
+	private @Nullable WeatherRenderState deferredWeatherState;
+
+	public void warnIfOitEnabled() {
+		if (shader.enabled && !oitWarningLogged && Minecraft.getInstance().options.improvedTransparency().get()) {
+			oitWarningLogged = true;
+			LogUtils.getLogger().warn("Ferrivoxel native shader: Improved Transparency (OIT) bypasses OwnTerrain's translucent water shader. Turn Improved Transparency OFF in Video Settings for native water and screen-space reflections (SSR).");
+		}
+	}
+
+	public boolean deferWeather(WeatherEffectRenderer weather, WeatherRenderState state, LevelRenderState level) {
+		if ((state.rainColumns.isEmpty() && state.snowColumns.isEmpty()) || !this.hasDepthFog(level)) return false;
+		if (this.deferredWeather == null) {
+			this.deferredWeather = weather;
+			this.deferredWeatherState = state;
+			this.weatherView.set(RenderSystem.getModelViewStack());
+			this.weatherFog = RenderSystem.getShaderFog();
+		}
+		return true;
+	}
+
+	public void compositeBeforeHand(GameRenderer renderer) {
+		this.compositeWorld(renderer, true);
+		var weather = this.deferredWeather;
+		if (weather == null) return;
+		var state = this.deferredWeatherState;
+		var fog = this.weatherFog;
+		this.deferredWeather = null;
+		this.deferredWeatherState = null;
+		this.weatherFog = null;
+		var target = renderer.mainRenderTarget();
+		var previousFog = RenderSystem.getShaderFog();
+		var modelView = RenderSystem.getModelViewStack().pushMatrix();
+		modelView.set(this.weatherView);
+		RenderSystem.setShaderFog(fog);
+		try (var pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Ferrivoxel weather after world fog",
+			target.getColorTextureView(), java.util.Optional.empty(), target.getDepthTextureView(), java.util.OptionalDouble.empty())) {
+			weather.render(state, pass);
+		} finally {
+			RenderSystem.setShaderFog(previousFog);
+			modelView.popMatrix();
+		}
+	}
+
+	public boolean hasDepthFog(LevelRenderState level) {
+		var camera = level.cameraRenderState;
+		if (this.postBytes == 0 || this.skyProjection == null || camera.fogData == null) return false;
+		if (shaderDimension() != 0) return clearDimensionView(camera);
+		return this.hasPostSky(level) && camera.fogData.environmentalEnd >= 64f;
+	}
+
+	public void compositeWorld(GameRenderer renderer, boolean beforeHand) {
+		boolean gradeOnly = false;
+		if (!beforeHand && this.earlyCompositeDone) {
+			this.earlyCompositeDone = false;
+			gradeOnly = this.gradeAfterWeather;
+			this.gradeAfterWeather = false;
+			if (!gradeOnly) return;
+		}
+		if (beforeHand) {
+			this.earlyCompositeDone = false;
+			this.gradeAfterWeather = false;
+		}
+		if (this.postBytes == 0) return;
+		var color = renderer.mainRenderTarget().getColorTexture();
+		var level = renderer.gameRenderState().levelRenderState;
+		var sky = level.skyRenderState;
+		int dimension = shaderDimension();
+		boolean overworld = sky.skybox == DimensionType.Skybox.OVERWORLD;
+		float day = overworld ? Math.clamp(((float) Math.cos(sky.sunAngle) + 0.12f) / 0.32f, 0f, 1f) : dimension == 0 ? 1f : 0f;
+		float seconds = (Math.floorMod(level.gameTime, 2400) + level.worldPartialTicks) / 20f;
+		var camera = level.cameraRenderState;
+		boolean underwater = camera.fogType == FogType.WATER;
+		long target = MetalBridge.textureHandle(color);
+		int passes;
+		if (beforeHand) {
+			boolean fog = this.hasDepthFog(level);
+			boolean clouds = shader.clouds && this.hasPostSky(level) && Float.isFinite(level.cloudHeight) && camera.pos.y > level.cloudHeight;
+			if (!fog && !clouds) return;
+			var depth = renderer.mainRenderTarget().getDepthTexture();
+			if (depth == null) return;
+			float sunX = dimension == 0 ? (float) -Math.sin(sky.sunAngle) : 0f;
+			float sunY = dimension == 0 ? (float) Math.cos(sky.sunAngle) : 0f;
+			float thunder = dimension == 0 ? thunderLevel(level.worldPartialTicks) : 0f;
+			float shaftStrength = shader.godrays && fog && dimension == 0
+				? this.projectSun(camera, sunX, sunY, sky.rainBrightness, thunder) : 0f;
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long frame = stack.nmalloc(16, shaftStrength > 0f ? 128 : 112);
+				// Use the world pass's full projection and rotation. Its depth is already complete and shader-readable.
+				this.skyInverse.set(this.skyProjection).mul(camera.viewRotationMatrix).invert().getToAddress(frame);
+				MemoryUtil.memPutFloat(frame + 64, (float) (camera.pos.x % 4096));
+				MemoryUtil.memPutFloat(frame + 68, (float) camera.pos.y);
+				MemoryUtil.memPutFloat(frame + 72, (float) (camera.pos.z % 4096));
+				MemoryUtil.memPutFloat(frame + 76, (Math.floorMod(level.gameTime, 81920) + level.worldPartialTicks) / 20f);
+				if (dimension == 0) {
+					MemoryUtil.memPutFloat(frame + 80, sunX);
+					MemoryUtil.memPutFloat(frame + 84, sunY);
+					MemoryUtil.memPutFloat(frame + 88, level.cloudHeight);
+					MemoryUtil.memPutFloat(frame + 92, sky.rainBrightness);
+					MemoryUtil.memPutFloat(frame + 96, thunder);
+				} else {
+					// Clouds are inactive, so these lanes carry the camera's interpolated biome fog.
+					var fogColor = camera.fogData.color;
+					MemoryUtil.memPutFloat(frame + 80, fogColor.x);
+					MemoryUtil.memPutFloat(frame + 84, fogColor.y);
+					MemoryUtil.memPutFloat(frame + 88, fogColor.z);
+					MemoryUtil.memPutFloat(frame + 92, 0f);
+					MemoryUtil.memPutFloat(frame + 96, 0f);
+				}
+				MemoryUtil.memPutFloat(frame + 100, camera.fogData != null ? camera.fogData.renderDistanceEnd : 256f);
+				MemoryUtil.memPutFloat(frame + 104, fog ? 1f : 0f);
+				MemoryUtil.memPutFloat(frame + 108, 0f);
+				int flags = (clouds ? 2 : 0) | (fog ? 4 : 0) | (dimension << 3);
+				if (shaftStrength > 0f) {
+					flags |= 32;
+					MemoryUtil.memPutFloat(frame + 112, this.sunClip.x);
+					MemoryUtil.memPutFloat(frame + 116, this.sunClip.y);
+					MemoryUtil.memPutFloat(frame + 120, shaftStrength);
+					MemoryUtil.memPutFloat(frame + 124, sunY);
+				}
+				boolean deferGrade = this.deferredWeather != null;
+				if (deferGrade) flags |= 64;
+				passes = OwnNative.compositeWorld(this.own, this.enc, target, MetalBridge.textureHandle(depth), frame, day, seconds, flags);
+				this.earlyCompositeDone = passes > 0;
+				this.gradeAfterWeather = deferGrade && this.earlyCompositeDone;
+			}
+		} else {
+			passes = OwnNative.compositeWorld(this.own, this.enc, target, 0, 0, day, seconds, (underwater ? 1 : 0) | (dimension << 3) | (gradeOnly ? 128 : 0));
+		}
+		if (passes > 0) MetalBridge.recordOwnPost(passes);
+	}
+
+	/** Project the world-space sun at infinity into the post-process UV convention. */
+	private float projectSun(CameraRenderState camera, float sunX, float sunY, float clear, float thunder) {
+		if (sunY <= -0.068f || clear <= 0.28f || thunder >= 0.78f) return 0f;
+		camera.viewRotationMatrix.transform(this.sunClip.set(sunX, sunY, 0f, 0f));
+		float facing = -this.sunClip.z;
+		if (facing <= 0.2f) return 0f;
+		// Keep the scattering source at the visible horizon as the sun disc slips below it.
+		if (sunY < 0.018f) camera.viewRotationMatrix.transform(this.sunClip.set(sunX, 0.018f, 0f, 0f));
+		this.skyProjection.transform(this.sunClip);
+		if (!(this.sunClip.w > 0f)) return 0f;
+		this.sunClip.x = 0.5f + 0.5f * this.sunClip.x / this.sunClip.w;
+		this.sunClip.y = 0.5f + 0.5f * this.sunClip.y / this.sunClip.w;
+		float edge = Math.max(Math.abs(this.sunClip.x - 0.5f), Math.abs(this.sunClip.y - 0.5f));
+		return (1f - smoothstep(0.49f, 0.65f, edge)) * smoothstep(0.2f, 0.53f, facing)
+			* smoothstep(-0.068f, -0.036f, sunY) * smoothstep(0.28f, 0.83f, clear) * (1f - smoothstep(0.17f, 0.78f, thunder));
 	}
 
 	private static String resource(String path) {
@@ -888,7 +1270,7 @@ public final class OwnTerrain {
 		}
 		OwnMesh m = this.meshes.computeIfAbsent(mesh, k -> new OwnMesh());
 		m.layers[2] = new Layer(start, n, new int[0], -1);
-		if (TFRUSTUM || TFR_PROBE) {
+		if (TFRUSTUM || TFR_PROBE || shader.enabled) {
 			float[] box = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
 			for (int v = 0, nv = n * 4; v < nv; v++) {
 				long a = src + (long) v * VERTEX_BYTES;
@@ -1068,6 +1450,7 @@ public final class OwnTerrain {
 		}
 		int meshesBefore = this.meshes.size();
 		MetalBridge.waitIdle(this.encoder);
+		this.releaseShaderResources();
 		this.processEvents();
 		for (Object m : new java.util.ArrayList<>(this.meshes.keySet())) this.release(m);
 		this.runDeferredNow();
@@ -1086,6 +1469,30 @@ public final class OwnTerrain {
 			meshesBefore, usedBefore * (double) ARENA_QUAD / 1048576, used * (double) ARENA_QUAD / 1048576, cap * (double) ARENA_QUAD / 1048576,
 			capBefore * (double) ARENA_QUAD / 1048576, recUsed, recCap, this.listCap, TS_SORTED_BYTES.get() / 1048576.0, this.orphansSwept,
 			OwnNative.liveBuffers(), OwnNative.liveBufferBytes() / 1048576.0);
+	}
+
+	private void releaseShaderResources() {
+		if (shader.enabled) OwnNative.releaseWaterDepth(this.own);
+		if (shader.post) {
+			OwnNative.releasePost(this.own);
+			this.postFormat = null;
+			this.postBytes = 0;
+		}
+		if (shader.shadows) {
+			OwnNative.releaseShadow(this.own);
+			OwnNative.release(this.shLists);
+			OwnNative.release(this.shArgs);
+			this.shLists = this.shArgs = 0;
+			this.shCap = 0;
+			this.shadowPrepared = false;
+			this.shadowStrength = 0f;
+			this.shadowGridSet = false;
+		}
+		this.skyProjection = null;
+		this.earlyCompositeDone = this.gradeAfterWeather = false;
+		this.deferredWeather = null;
+		this.deferredWeatherState = null;
+		this.weatherFog = null;
 	}
 
 	/**
@@ -2062,32 +2469,58 @@ public final class OwnTerrain {
 	 * Vanilla's opaque terrain group (solid, cutout) for this frame, into the level's open render pass. False when nothing
 	 * could be drawn (no render encoder open): the caller then lets vanilla draw.
 	 */
-	/** Three float4s shared with OwnLighting in terrain.metal. Use the sky renderer's extracted angles. */
-	private static void writeLighting(long address, CameraRenderState camera) {
+	private static int heldEmission(Item item) {
+		if (item == Items.LAVA_BUCKET) return 15;
+		return item instanceof BlockItem block ? block.getBlock().defaultBlockState().getLightEmission() : 0;
+	}
+
+	private static void writeHandLight(long address) {
+		if (!(Minecraft.getInstance().getCameraEntity() instanceof LivingEntity entity) || entity.isSpectator()) return;
+		Item main = entity.getMainHandItem().getItem(), off = entity.getOffhandItem().getItem();
+		int mainLight = heldEmission(main), offLight = heldEmission(off);
+		int strength = Math.max(mainLight, offLight);
+		if (strength == 0) return;
+		Item source = mainLight >= offLight ? main : off;
+		boolean soul = source == Items.SOUL_TORCH || source == Items.SOUL_LANTERN || source == Items.SOUL_CAMPFIRE;
+		MemoryUtil.memPutFloat(address, soul ? 0.26f : 1.0f);
+		MemoryUtil.memPutFloat(address + 4, soul ? 0.76f : 0.56f);
+		MemoryUtil.memPutFloat(address + 8, soul ? 1.0f : 0.23f);
+		MemoryUtil.memPutFloat(address + 12, strength / 15f);
+	}
+
+	/** Four float4s shared with OwnLighting in terrain.metal. Use the sky renderer's extracted angles. */
+	private void writeLighting(long address, CameraRenderState camera) {
 		var level = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState;
 		var sky = level.skyRenderState;
-		boolean overworldSky = sky.skybox == net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD;
-		float sunX = (float) -Math.sin(sky.sunAngle);
-		float sunY = (float) Math.cos(sky.sunAngle);
+		int dimension = shaderDimension();
+		boolean overworldSky = sky.skybox == DimensionType.Skybox.OVERWORLD && dimension == 0;
+		float sunX = dimension == 0 ? (float) -Math.sin(sky.sunAngle) : 0f;
+		float sunY = dimension == 0 ? (float) Math.cos(sky.sunAngle) : 0f;
 		float day = Math.clamp((sunY + 0.12f) / 0.32f, 0.0f, 1.0f);
 		MemoryUtil.memPutFloat(address, sunX);
 		MemoryUtil.memPutFloat(address + 4, sunY);
+		MemoryUtil.memPutFloat(address + 8, level.cloudHeight);
 		MemoryUtil.memPutFloat(address + 12, day);
-		MemoryUtil.memPutFloat(address + 16, Math.clamp(1.0f - sky.rainBrightness, 0.0f, 1.0f));
-		// Wrap on an integer multiple of the shader's wave period.
-		MemoryUtil.memPutFloat(address + 20, (Math.floorMod(level.gameTime, 2560) + level.worldPartialTicks) / 20.0f);
-		MemoryUtil.memPutFloat(address + 24, overworldSky ? 1.0f : 0.0f);
-		MemoryUtil.memPutFloat(address + 28, overworldSky && camera.fogType == net.minecraft.world.level.material.FogType.NONE ? 1.0f : 0.0f);
+		MemoryUtil.memPutFloat(address + 16, dimension == 0 ? Math.clamp(1.0f - sky.rainBrightness, 0.0f, 1.0f) : 0f);
+		// Each wind component moves a whole number of 512-block periods in 4096 seconds.
+		MemoryUtil.memPutFloat(address + 20, (Math.floorMod(level.gameTime, 81920) + level.worldPartialTicks) / 20.0f);
+		MemoryUtil.memPutFloat(address + 24, overworldSky ? thunderLevel(level.worldPartialTicks) : -1f - dimension);
+		FogType medium = camera.fogType;
+		float waterOrAir = !overworldSky ? 0f : medium == FogType.WATER ? -1f : medium == FogType.NONE ? (this.hasDepthFog(level) ? 2f : 1f) : 0f;
+		MemoryUtil.memPutFloat(address + 28, waterOrAir);
 		MemoryUtil.memPutFloat(address + 32, (float) camera.pos.x);
 		MemoryUtil.memPutFloat(address + 36, (float) camera.pos.y);
 		MemoryUtil.memPutFloat(address + 40, (float) camera.pos.z);
+		if (shader.post) MemoryUtil.memPutFloat(address + 44, this.postBytes > 0 ? 1f : 0f);
+		writeHandLight(address + 48);
 	}
 
 	public boolean drawOpaque(CameraRenderState camera, int renderDistance, long fadeMs, GpuSampler sampler, GpuTextureView atlas,
 		List<SectionRenderDispatcher.RenderSection> visible) {
 		if (!MetalBridge.inRenderPass(this.encoder)) return false;
 		if (NO_FADE) fadeMs = 0;
-		this.beginFrame();
+		if (!shader.shadows || !this.shadowPrepared) this.beginFrame();
+		if (shader.shadows) this.shadowPrepared = false;
 		String mode = PROBE_MS > 0 ? this.probe() : "draw";
 		if (mode.startsWith("x-")) {
 			// (translucent probe modes: the opaque terrain as "draw")
@@ -2224,8 +2657,9 @@ public final class OwnTerrain {
 			MemoryUtil.memPutLong(u + 56, fog.offset());
 			GpuTextureView light = Minecraft.getInstance().gameRenderer.lightmap();
 			GpuSampler lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-			long d = stack.ncalloc(16, 1, DRAW_FRAME_BYTES);
-			if (NATIVE_SHADER) writeLighting(d + LIGHTING_OFFSET, camera);
+			long d = stack.ncalloc(16, 1, drawFrameBytes());
+			if (shader.enabled) writeLighting(d + LIGHTING_OFFSET, camera);
+			if (shader.shadows) this.writeShadow(d + SHADOW_OFFSET);
 			MemoryUtil.memPutInt(d + 4, fc != null ? nowMs : (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {
@@ -2302,69 +2736,193 @@ public final class OwnTerrain {
 		return true;
 	}
 
-	// ---- native shading's sun shadows (mcopt.metal.shade.ShadeOwnShadows): our units culled from the light's view ----
-	private long shArgs, shLists, shTested, shFat;
+	// The light cull reads the same published sections and records as the main pass.
+	private long shArgs, shLists;
 	private int shCap;
-	/** The block atlas and its sampler as the last opaque draw bound them (the shadows' cutout test samples them). */
+	private boolean shadowPrepared;
+	private boolean directionalEntitiesDrawn;
+	private float shadowStrength;
+	private boolean shadowGridSet;
+	private int shadowAnchorX, shadowAnchorY, shadowAnchorZ;
+	private double shadowPhaseX, shadowPhaseY, shadowPhaseZ;
+	private Matrix4f lightViewProj;
+	private Vector4f shadowPlane;
+	/** The atlas and sampler last bound by the opaque draw. */
 	public long lastAtlas, lastAtlasSampler;
 
-	/**
-	 * Culls our units for one shadow cascade into lists of their own, in the pre command buffer (it runs before this frame's
-	 * passes). clip: camera-relative world -> the cascade's clip space, an orthographic box whose four sides are the cull's planes;
-	 * (lx, ly, lz): the unit direction to the light, so the facing test keeps the faces turned toward it (the cull sees a camera
-	 * 4096 blocks out along it; the planes are moved by the same amount, which leaves them where they were). The distance rule
-	 * is the camera's, as for the view. Reads the section table of the last frame drawn. False when nothing is published yet.
-	 */
-	public boolean shadowCull(Matrix4fc clip, float lx, float ly, float lz) {
-		if (this.maxSlot < 0 || this.frame == 0) return false;
-		net.minecraft.client.renderer.ViewArea va = Minecraft.getInstance().levelRenderer.viewArea();
-		if (va == null) return false;
+	private void writeShadow(long address) {
+		if (this.shadowStrength <= 0f) return;
+		this.lightViewProj.getToAddress(address);
+		MemoryUtil.memPutFloat(address + 64, this.shadowStrength);
+		MemoryUtil.memPutFloat(address + 68, shader.shadowRange);
+		MemoryUtil.memPutFloat(address + 72, 1f / shader.shadowRes);
+		MemoryUtil.memPutFloat(address + 76, 8f * shader.shadowRange);
+	}
+
+	private static float smoothstep(float low, float high, float value) {
+		float t = Math.clamp((value - low) / (high - low), 0f, 1f);
+		return t * t * (3f - 2f * t);
+	}
+
+	public boolean directionalEntityShadowsActive() {
+		return shader.entityShadows && this.directionalEntitiesDrawn && this.shadowStrength > 0f;
+	}
+
+	public void resetDirectionalEntityShadows() {
+		this.directionalEntitiesDrawn = false;
+	}
+
+	private OwnEntityShadowPass entityShadowPass;
+
+	public boolean hasNearbyShadowEntity(LevelRenderState level) {
+		if (!shader.entityShadows || shaderDimension() == NETHER_DIMENSION) return false;
+		var eye = level.cameraRenderState.pos;
+		var states = level.entityRenderStates;
+		for (int i = 0; i < states.size(); i++) {
+			var entity = states.get(i);
+			double x = entity.x - eye.x, z = entity.z - eye.z, y = entity.y - eye.y;
+			if (!entity.isInvisible && x * x + y * y + z * z < shader.shadowRange * shader.shadowRange) return true;
+		}
+		return false;
+	}
+
+	public void prepareShadow(CameraRenderState camera, int renderDistance, GpuTextureView atlas, GpuSampler sampler,
+		FeatureRenderDispatcher.PreparedFrame features) {
+		if (!shader.shadows) return;
+		this.beginFrame();
+		this.shadowPrepared = true;
+		this.shadowStrength = 0f;
+		this.directionalEntitiesDrawn = false;
+		var level = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState;
+		var sky = level.skyRenderState;
+		float sunHeight = (float) Math.cos(sky.sunAngle);
+		float angle = sunHeight >= 0f ? sky.sunAngle : sky.moonAngle;
+		int dimension = shaderDimension();
+		boolean end = dimension == END_DIMENSION;
+		float strength = end ? 1f : sky.skybox == DimensionType.Skybox.OVERWORLD && dimension == 0
+			? smoothstep(0.015f, 0.18f, Math.abs(sunHeight)) * smoothstep(0.08f, 0.65f, sky.rainBrightness)
+				* (sunHeight >= 0f ? 1f : 0.72f) : 0f;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long data = stack.ncalloc(16, 1, SHADOW_FRAME_BYTES);
+			int ring = (int) (this.frame % FRAMES);
+			if (strength > 0f && this.maxSlot >= 0 && this.listCap > 0) {
+				// Hold the shadow basis for a sub-texel change at the map edge. The visible sun and diffuse light stay continuous.
+				double angleStep = Math.TAU / (4.0 * shader.shadowRes);
+				double stableAngle = Math.rint(angle / angleStep) * angleStep;
+				double x = -Math.sin(stableAngle), y = Math.max(0.20, Math.cos(stableAngle));
+				double length = Math.hypot(x, y);
+				// Match ownEndKey in MSL. The End's azimuth and elevation never follow the world clock.
+				double lx = end ? 0.8 : x / length, ly = end ? 0.6 : y / length;
+				double axisX = end ? Math.sqrt(0.5) : 1.0, axisZ = end ? -axisX : 0.0;
+				float range = shader.shadowRange;
+				double texel = 2.0 * range / shader.shadowRes;
+				int bx = camera.blockPos.getX(), by = camera.blockPos.getY(), bz = camera.blockPos.getZ();
+				this.rebaseShadowGrid(bx, by, bz, lx, ly, axisX, axisZ, texel);
+				double dx = camera.pos.x - this.shadowAnchorX, dy = camera.pos.y - this.shadowAnchorY;
+				double dz = camera.pos.z - this.shadowAnchorZ;
+				double horizontal = axisX * dx + axisZ * dz;
+				double lightX = this.shadowPhaseX + (axisZ * dx - axisX * dz);
+				double lightY = this.shadowPhaseY + Math.fma(-ly, horizontal, lx * dy);
+				double lightZ = this.shadowPhaseZ + Math.fma(-lx, horizontal, -ly * dy);
+				double xOffset = shadowSnapResidual(lightX, texel);
+				double yOffset = shadowSnapResidual(lightY, texel);
+				double zOffset = shadowSnapResidual(lightZ, texel);
+				// Use a fixed horizontal basis for each dimension. Narrow only after the local snap.
+				double depthSpan = 8.0 * range;
+				this.lightViewProj.set((float) (axisZ / range), (float) (-ly * axisX / range), (float) (-lx * axisX / depthSpan), 0,
+					0, (float) (lx / range), (float) (-ly / depthSpan), 0,
+					(float) (-axisX / range), (float) (-ly * axisZ / range), (float) (-lx * axisZ / depthSpan), 0,
+					(float) (xOffset / range), (float) (yOffset / range), (float) (0.5 + zOffset / depthSpan), 1);
+				this.lightViewProj.getToAddress(data);
+				MemoryUtil.memPutInt(data + 64, bx);
+				MemoryUtil.memPutInt(data + 68, by);
+				MemoryUtil.memPutInt(data + 72, bz);
+				long fraction = stack.ncalloc(16, 1, 16);
+				MemoryUtil.memPutFloat(fraction, (float) (bx - camera.pos.x));
+				MemoryUtil.memPutFloat(fraction + 4, (float) (by - camera.pos.y));
+				MemoryUtil.memPutFloat(fraction + 8, (float) (bz - camera.pos.z));
+				if (shader.waving) MemoryUtil.memPutFloat(fraction + 12, (level.gameTime % 24000 + level.worldPartialTicks) / 24000f);
+				this.arenaLock.readLock().lock();
+				try {
+					long cull = this.shadowCullFrame(stack, camera, renderDistance, (float) (lx * axisX), (float) ly, (float) (lx * axisZ));
+					OwnNative.drawShadow(this.own, this.enc, shader.shadowRes, data, fraction, this.arenaBuffer, this.tables[ring],
+						this.recBuffer, this.shLists, this.shArgs, this.shCap, cull, this.maxSlot + 1,
+						MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), features != null ? range : 0f);
+					if (features != null) {
+						this.entityShadowPass.begin(this.own, this.encoder);
+						try {
+							((OwnShadowFeatures) features).drawShadowModels(this.entityShadowPass);
+							this.directionalEntitiesDrawn = this.entityShadowPass.renderedModels();
+						} finally {
+							this.entityShadowPass.close();
+						}
+					}
+				} finally {
+					this.arenaLock.readLock().unlock();
+				}
+				this.shadowStrength = strength;
+			} else {
+				// Keep a valid texture binding for the specialized fragment pipeline in dimensions without a sky.
+				OwnNative.drawShadow(this.own, this.enc, shader.shadowRes, data, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0f);
+			}
+		}
+	}
+
+	private void rebaseShadowGrid(int x, int y, int z, double lx, double ly, double axisX, double axisZ, double texel) {
+		if (this.shadowGridSet) {
+			double dx = (double) x - this.shadowAnchorX, dy = (double) y - this.shadowAnchorY;
+			double dz = (double) z - this.shadowAnchorZ;
+			if (Math.max(Math.max(Math.abs(dx), Math.abs(dy)), Math.abs(dz)) < 48.0) return;
+			// Preserve the texel phase when moving the local pivot. The sun now rotates around nearby blocks.
+			double horizontal = axisX * dx + axisZ * dz;
+			this.shadowPhaseX = shadowSnapResidual(this.shadowPhaseX + (axisZ * dx - axisX * dz), texel);
+			this.shadowPhaseY = shadowSnapResidual(this.shadowPhaseY + Math.fma(-ly, horizontal, lx * dy), texel);
+			this.shadowPhaseZ = shadowSnapResidual(this.shadowPhaseZ + Math.fma(-lx, horizontal, -ly * dy), texel);
+		} else {
+			this.shadowPhaseX = this.shadowPhaseY = this.shadowPhaseZ = 0.0;
+			this.shadowGridSet = true;
+		}
+		this.shadowAnchorX = x;
+		this.shadowAnchorY = y;
+		this.shadowAnchorZ = z;
+	}
+
+	private static double shadowSnapResidual(double center, double texel) {
+		return Math.fma(-Math.floor(center / texel), texel, center);
+	}
+
+	private long shadowCullFrame(MemoryStack stack, CameraRenderState camera, int renderDistance, float lx, float ly, float lz) {
 		if (this.shCap != this.listCap) {
-			for (long b : new long[] {this.shLists, this.shTested, this.shFat}) if (b != 0) this.later(() -> OwnNative.release(b));
-			this.shLists = OwnNative.buffer(this.ctx, 4L * this.listCap * 4, false);
-			this.shTested = OwnNative.buffer(this.ctx, (long) this.listCap * 4, false);
-			this.shFat = OwnNative.buffer(this.ctx, FAT ? 4L * this.listCap * 32 : 16, false);
+			long previous = this.shLists;
+			if (previous != 0) this.later(() -> OwnNative.release(previous));
+			this.shLists = OwnNative.buffer(this.ctx, 8L * this.listCap, false);
 			if (this.shArgs == 0) this.shArgs = OwnNative.buffer(this.ctx, 128, 2);
 			this.shCap = this.listCap;
 		}
-		net.minecraft.world.phys.Vec3 pos = Minecraft.getInstance().gameRenderer.mainCamera().position();
-		final float shift = 4096.0F;
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long f = stack.ncalloc(16, 1, CULL_FRAME_BYTES);
-			Vector4f pl = new Vector4f();
-			int[] planes = {Matrix4fc.PLANE_NX, Matrix4fc.PLANE_PX, Matrix4fc.PLANE_NY, Matrix4fc.PLANE_PY};
-			for (int i = 0; i < 4; i++) {
-				clip.frustumPlane(planes[i], pl);
-				MemoryUtil.memPutFloat(f + i * 16L, pl.x);
-				MemoryUtil.memPutFloat(f + i * 16L + 4, pl.y);
-				MemoryUtil.memPutFloat(f + i * 16L + 8, pl.z);
-				MemoryUtil.memPutFloat(f + i * 16L + 12, pl.w + shift * (pl.x * lx + pl.y * ly + pl.z * lz));
-			}
-			int bx = (int) Math.floor(pos.x), by = (int) Math.floor(pos.y), bz = (int) Math.floor(pos.z);
-			MemoryUtil.memPutInt(f + 64, bx);
-			MemoryUtil.memPutInt(f + 68, by);
-			MemoryUtil.memPutInt(f + 72, bz);
-			MemoryUtil.memPutFloat(f + 80, (float) (bx - pos.x) - lx * shift);
-			MemoryUtil.memPutFloat(f + 84, (float) (by - pos.y) - ly * shift);
-			MemoryUtil.memPutFloat(f + 88, (float) (bz - pos.z) - lz * shift);
-			MemoryUtil.memPutInt(f + 96, bx >> 4);
-			MemoryUtil.memPutInt(f + 100, by >> 4);
-			MemoryUtil.memPutInt(f + 104, bz >> 4);
-			MemoryUtil.memPutInt(f + 112, va.getViewDistance());
-			MemoryUtil.memPutInt(f + 116, this.maxSlot + 1);
-			MemoryUtil.memPutInt(f + 120, this.shCap);
-			MemoryUtil.memPutInt(f + 128, RUN);
-			MemoryUtil.memPutInt(f + 136, FAT ? 1 : 0);
-			int k = (int) (this.frame % FRAMES);
-			OwnNative.cull(this.own, this.enc, f, CULL_FRAME_BYTES, this.tables[k], this.recBuffer, this.shArgs, this.shLists, this.masks[k], this.maxSlot + 1,
-				this.prevVis, this.curVis, this.shTested, 0, this.shFat);
+		long f = stack.ncalloc(16, 1, CULL_FRAME_BYTES);
+		float shift = 4096f;
+		for (int i = 0; i < 4; i++) {
+			Vector4f plane = this.lightViewProj.frustumPlane(i, this.shadowPlane);
+			MemoryUtil.memPutFloat(f + i * 16L, plane.x);
+			MemoryUtil.memPutFloat(f + i * 16L + 4, plane.y);
+			MemoryUtil.memPutFloat(f + i * 16L + 8, plane.z);
+			MemoryUtil.memPutFloat(f + i * 16L + 12, plane.w + shift * (plane.x * lx + plane.y * ly + plane.z * lz));
 		}
-		return true;
-	}
-
-	/** What a shadow draw after shadowCull reads: arena, section table, records, lists, indirect arguments (solid at 0, cutout at 20), list capacity. */
-	public long[] shadowBuffers() {
-		return new long[] {this.arenaBuffer, this.tables[(int) (this.frame % FRAMES)], this.recBuffer, FAT ? this.shFat : this.shLists, this.shArgs, this.shCap};
+		int bx = camera.blockPos.getX(), by = camera.blockPos.getY(), bz = camera.blockPos.getZ();
+		MemoryUtil.memPutInt(f + 64, bx);
+		MemoryUtil.memPutInt(f + 68, by);
+		MemoryUtil.memPutInt(f + 72, bz);
+		MemoryUtil.memPutFloat(f + 80, (float) (bx - camera.pos.x) - lx * shift);
+		MemoryUtil.memPutFloat(f + 84, (float) (by - camera.pos.y) - ly * shift);
+		MemoryUtil.memPutFloat(f + 88, (float) (bz - camera.pos.z) - lz * shift);
+		MemoryUtil.memPutInt(f + 96, bx >> 4);
+		MemoryUtil.memPutInt(f + 100, by >> 4);
+		MemoryUtil.memPutInt(f + 104, bz >> 4);
+		MemoryUtil.memPutInt(f + 112, renderDistance);
+		MemoryUtil.memPutInt(f + 116, this.maxSlot + 1);
+		MemoryUtil.memPutInt(f + 120, this.shCap);
+		MemoryUtil.memPutInt(f + 128, RUN);
+		return f;
 	}
 
 	public static boolean compact() {
@@ -2667,6 +3225,54 @@ public final class OwnTerrain {
 		}
 	}
 
+	private float waterMinY, waterMaxY;
+	private Matrix4f waterProjection;
+	private Matrix4f waterClip;
+
+	/** Project translucent mesh bounds into a conservative row range. Near-plane intersections use all rows. */
+	private void waterRows(OwnMesh mesh, int slot, double cx, double cy, double cz, Matrix4fc clip) {
+		if (this.waterMinY <= -1f && this.waterMaxY >= 1f) return;
+		float[] bounds = mesh.tBox;
+		if (bounds == null) {
+			this.waterMinY = -1f;
+			this.waterMaxY = 1f;
+			return;
+		}
+		long section = this.master + (long) slot * SECTION_BYTES;
+		float ox = (float) (MemoryUtil.memGetInt(section) - cx);
+		float oy = (float) (MemoryUtil.memGetInt(section + 4) - cy);
+		float oz = (float) (MemoryUtil.memGetInt(section + 8) - cz);
+		float bottom = 1f, top = -1f;
+		boolean inFront = false, behind = false;
+		float maxW = Float.NEGATIVE_INFINITY;
+		for (int corner = 0; corner < 8; corner++) {
+			float x = ox + bounds[(corner & 1) == 0 ? 0 : 3] + ((corner & 1) == 0 ? -TFR_EPS : TFR_EPS);
+			float y = oy + bounds[(corner & 2) == 0 ? 1 : 4] + ((corner & 2) == 0 ? -TFR_EPS : TFR_EPS);
+			float z = oz + bounds[(corner & 4) == 0 ? 2 : 5] + ((corner & 4) == 0 ? -TFR_EPS : TFR_EPS);
+			float w = clip.m03() * x + clip.m13() * y + clip.m23() * z + clip.m33();
+			maxW = Math.max(maxW, w);
+			if (!(w > 0.05f)) {
+				behind = true;
+				continue;
+			}
+			inFront = true;
+			float row = (clip.m01() * x + clip.m11() * y + clip.m21() * z + clip.m31()) / w;
+			bottom = Math.min(bottom, row);
+			top = Math.max(top, row);
+		}
+		if (behind && inFront) {
+			this.waterMinY = -1f;
+			this.waterMaxY = 1f;
+		} else if (inFront) {
+			this.waterMinY = Math.min(this.waterMinY, Math.clamp(bottom, -1f, 1f));
+			this.waterMaxY = Math.max(this.waterMaxY, Math.clamp(top, -1f, 1f));
+		} else if (!(maxW <= 0f)) {
+			// A box entirely inside the near clip range may still intersect it.
+			this.waterMinY = -1f;
+			this.waterMaxY = 1f;
+		}
+	}
+
 	public boolean drawTranslucent(CameraRenderState camera, long fadeMs, GpuSampler sampler, GpuTextureView atlas, List<SectionRenderDispatcher.RenderSection> visible) {
 		if (!TRANSLUCENT || !MetalBridge.inRenderPass(this.encoder)) return false;
 		// (probe modes "notrans" / "skipall": our translucent terrain not drawn, the frame's translucent cost measured apart)
@@ -2752,6 +3358,21 @@ public final class OwnTerrain {
 			}
 			this.tFrSkipped = this.tFrSkippedQ = this.tFrListed = 0;
 		}
+		if (shader.enabled && n == 0) return true;
+		Matrix4f proj = this.waterProjection;
+		Matrix4f clip = this.waterClip;
+		Matrix4fc view = camera.viewRotationMatrix;
+		long pa = 0;
+		if (shader.enabled) {
+			pa = MetalBridge.bufferAddress(projection.buffer());
+			if (pa != 0) proj.setFromAddress(pa + projection.offset());
+			else proj.set(camera.projectionMatrix);
+			clip.set(proj).mul(view);
+		}
+		if (shader.enabled) {
+			this.waterMinY = 1f;
+			this.waterMaxY = -1f;
+		}
 		int entry = FAT ? 32 : 4;
 		if (n > this.tListCap || this.tArgs == 0) {
 			int cap = Math.max(1024, Integer.highestOneBit(Math.max(1, n)) * 2);
@@ -2788,6 +3409,14 @@ public final class OwnTerrain {
 					Layer ol = m.layers[2];
 					if (ol != null) this.tFrSkippedQ += ol.quadCount;
 					continue;
+				}
+			}
+			if (shader.enabled && (!(TCULL && m.tUse) || m.fRecCount > 0)) {
+				if (pa == 0) {
+					this.waterMinY = -1f;
+					this.waterMaxY = 1f;
+				} else {
+					this.waterRows(m, slot, cx, cy, cz, clip);
 				}
 			}
 			if (TSTAT) {
@@ -2851,12 +3480,13 @@ public final class OwnTerrain {
 		MemoryUtil.memPutInt(args + 12, 0);
 		MemoryUtil.memPutInt(args + 16, 0);
 		if (at == 0) return true;
-		Matrix4f proj = new Matrix4f();
-		long pa = MetalBridge.bufferAddress(projection.buffer());
-		if (pa != 0) proj.setFromAddress(pa + projection.offset());
-		else proj.set(camera.projectionMatrix);
-		Matrix4fc view = camera.viewRotationMatrix;
-		Matrix4f clip = new Matrix4f(proj).mul(view);
+		if (!shader.enabled) {
+			proj = new Matrix4f();
+			pa = MetalBridge.bufferAddress(projection.buffer());
+			if (pa != 0) proj.setFromAddress(pa + projection.offset());
+			else proj.set(camera.projectionMatrix);
+			clip = new Matrix4f(proj).mul(view);
+		}
 		GpuBufferSlice terrain = RenderSystem.getDynamicUniforms().writeTerrainTransform(new Matrix4f(view), atlas.getWidth(0), atlas.getHeight(0));
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long u = stack.nmalloc(8, 8 * 8);
@@ -2870,19 +3500,29 @@ public final class OwnTerrain {
 			MemoryUtil.memPutLong(u + 56, fog.offset());
 			GpuTextureView light = Minecraft.getInstance().gameRenderer.lightmap();
 			GpuSampler lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-			long d = stack.ncalloc(16, 1, DRAW_FRAME_BYTES);
-			if (NATIVE_SHADER) writeLighting(d + LIGHTING_OFFSET, camera);
+			long d = stack.ncalloc(16, 1, drawFrameBytes());
+			if (shader.enabled) writeLighting(d + LIGHTING_OFFSET, camera);
+			if (shader.shadows) this.writeShadow(d + SHADOW_OFFSET);
 			MemoryUtil.memPutInt(d + 4, (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {
 				MemoryUtil.memPutInt(d + 12, 1);
 				clip.getToAddress(d + 16);
 			}
+			if (shader.enabled) {
+				boolean reflect = shader.ssr && camera.fogType == FogType.NONE
+					&& Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.skyRenderState.skybox
+						== DimensionType.Skybox.OVERWORLD;
+				int copies = OwnNative.copyWaterDepth(this.own, this.enc, this.waterMinY, this.waterMaxY, reflect);
+				if (copies == 0) return false;
+				MetalBridge.recordOwnWaterCopies(copies);
+				MetalBridge.restoreOwnScissor(this.encoder);
+			}
 			// (tprobe 8: the translucent draw with the frag variants' half colour and lean varyings: K_HALF 1 << 18, K_LEAN 1 << 19; thalf:
 			// half on both parts, lean on the second)
 			int half = TPROBE == 8 ? 1 << 18 | 1 << 19 : this.tHalfNow ? 1 << 18 : 0;
 			if (richN > 0 || !leanPart)
-				OwnNative.draw(this.own, this.enc, 3 | half | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
+				OwnNative.draw(this.own, this.enc, 3 | half | OwnFrag.tKind(), d, drawFrameBytes(), this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
 					MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler),
 					TFLAT ? this.tIndices(at) : 0);
 			if (leanPart || this.tHalfNow && !this.tLeanWarm) {
@@ -2890,13 +3530,14 @@ public final class OwnTerrain {
 				// so its compile can't land mid-flight)
 				this.tLeanWarm = true;
 				MemoryUtil.memPutInt(d, richN);  // (DrawFrame.listBase: the lean part's first entry)
-				OwnNative.draw(this.own, this.enc, 3 | half | 1 << 19 | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
+				OwnNative.draw(this.own, this.enc, 3 | half | 1 << 19 | OwnFrag.tKind(), d, drawFrameBytes(), this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
 					k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), 0);
 				this.tsLeanUnits += at - richN;
 			}
 			this.tsAllUnits += at;
 		}
-		MetalBridge.reapplyPipeline(this.encoder);
+		if (shader.enabled) MetalBridge.restorePass(this.encoder);
+		else MetalBridge.reapplyPipeline(this.encoder);
 		return true;
 	}
 
@@ -2990,7 +3631,7 @@ public final class OwnTerrain {
 		int greater = this.quadsCutFirst && (list & 1) == 0 ? OwnFrag.K_GREATER : 0;
 		// (OwnFrag.QMESH: the list by mesh shading; its count and start are read from qArgs by list number, its dispatch at qArgs 128 + list * 12)
 		if (this.quadsMesh) MemoryUtil.memPutInt(d, list);
-		OwnNative.draw(this.own, this.enc, (list & 1) | 128 | greater | (QUADS_LIST ? 1 << 20 : 0) | this.quadsKind | OwnFrag.qmeshKind(this.quadsMesh), d, DRAW_FRAME_BYTES, arena,
+		OwnNative.draw(this.own, this.enc, (list & 1) | 128 | greater | (QUADS_LIST ? 1 << 20 : 0) | this.quadsKind | OwnFrag.qmeshKind(this.quadsMesh), d, drawFrameBytes(), arena,
 			this.tables[k], this.recBuffer, this.quadOwner, this.qArgs, this.quadsMesh ? 128 + list * 12L : list * 20L, u,
 			MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), this.qIdx);
 	}
@@ -3023,7 +3664,7 @@ public final class OwnTerrain {
 		int kind = ((list & 4) != 0 ? 2 : (list & 8) != 0 ? 4 + (list & 1) : list & 1) | (list >> 4 & 3) << 4;
 		if ((list & 256) != 0) kind = 6;          // the cutout depth pre-pass
 		if ((list & 512) != 0) kind |= 64;        // cutout colour after it: depth EQUAL
-		OwnNative.draw(this.own, this.enc, kind, d, DRAW_FRAME_BYTES, arena, this.tables[k], this.recBuffer, FAT ? this.fat : this.lists, this.args, (list & 3) * 20L, u,
+		OwnNative.draw(this.own, this.enc, kind, d, drawFrameBytes(), arena, this.tables[k], this.recBuffer, FAT ? this.fat : this.lists, this.args, (list & 3) * 20L, u,
 			MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler));
 	}
 

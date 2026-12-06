@@ -1501,6 +1501,29 @@ void mc_render_resume(Enc *enc, id<MTLComputeCommandEncoder> compute) {
 	}
 }
 
+// The water snapshot uses this encoder's existing reusable descriptor. All attachments are loaded.
+void mc_render_resume_after_blit(Enc *enc) {
+	endBlit(enc);
+	@autoreleasepool {
+		MTLRenderPassDescriptor *rp = keptPass(enc, enc->colorCount, enc->colors, enc->depth);
+		for (int i = 0; i < enc->colorCount; i++) {
+			if (!enc->colors[i]) continue;
+			MTLRenderPassColorAttachmentDescriptor *c = rp.colorAttachments[i];
+			c.texture = enc->colors[i];
+			c.loadAction = MTLLoadActionLoad;
+			c.storeAction = MTLStoreActionUnknown;
+		}
+		rp.depthAttachment.texture = enc->depth;
+		rp.depthAttachment.loadAction = MTLLoadActionLoad;
+		rp.depthAttachment.storeAction = MTLStoreActionUnknown;
+		openRender(enc, rp);
+		if (enc->samples) enc->cpuPassSampled = 1;
+		// The command buffer owns the resources now, including any that may be resized before the next use.
+		for (int i = 0; i < enc->colorCount; i++) rp.colorAttachments[i].texture = nil;
+		rp.depthAttachment.texture = nil;
+	}
+}
+
 void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilState> depth, int cull, int wireframe,
 	float biasConstant, float biasSlope, int primitive) {
 	id<MTLRenderCommandEncoder> r = enc->render;

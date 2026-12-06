@@ -1110,7 +1110,7 @@ final class OwnFrag {
 					if (this.a1sNow > 0 && layer == 0 && bank == 0 && lists == this.lists && id == this.a1sId && !c.mesh && (kind & K_EXACT) == 0
 						&& this.a1sPassOk()) {
 						// (tl.a1Split: this list as its two draws, the render encoder ended and reopened between them)
-						this.bound = OwnNative.draw(this.own, this.enc, k | (this.bound ? K_BOUND : 0), d, OwnTerrain.DRAW_FRAME_BYTES, arena, table, recs, lists,
+						this.bound = OwnNative.draw(this.own, this.enc, k | (this.bound ? K_BOUND : 0), d, OwnTerrain.drawFrameBytes(), arena, table, recs, lists,
 							this.a1sCur, 0, u, this.hAtlas, this.hSampler, this.hLight, this.hLightSampler) == 1;
 						if (OwnNative.tlRestart(this.enc, 1) > 0) {
 							this.a1sDidSplit = true;
@@ -1121,7 +1121,7 @@ final class OwnFrag {
 						ar = this.a1sCur;
 						argsOffset = 20;
 					}
-					this.bound = OwnNative.draw(this.own, this.enc, k | (this.bound ? K_BOUND : 0), d, OwnTerrain.DRAW_FRAME_BYTES, arena, table, recs, lists, ar,
+					this.bound = OwnNative.draw(this.own, this.enc, k | (this.bound ? K_BOUND : 0), d, OwnTerrain.drawFrameBytes(), arena, table, recs, lists, ar,
 						argsOffset, u, this.hAtlas, this.hSampler, this.hLight, this.hLightSampler) == 1;
 				} catch (IllegalStateException e) {
 					this.failed.add(k);

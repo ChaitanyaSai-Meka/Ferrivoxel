@@ -8,12 +8,52 @@ import mcopt.metal.MetalBridge;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
+import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /** Downcalls into mcown.m. Pointers cross as longs, as everywhere in the backend. */
 final class OwnNative {
 	private static final Linker LINKER = Linker.nativeLinker();
+
+	// Resolve optional entry points at first use, including after an in-game enable.
+	private static final class ShaderCalls {
+		private static final MethodHandle SHADOW_DRAW = fn("mco_shadow_draw", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+				JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_LONG, JAVA_INT);
+		private static final MethodHandle SHADOW_ENTITY = fn("mco_shadow_entity", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+				JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT);
+		private static final MethodHandle SHADOW_END = fn("mco_shadow_end", false, null, JAVA_LONG);
+		private static final MethodHandle SHADOW_RELEASE = fn("mco_shadow_release", false, null, JAVA_LONG);
+		private static final MethodHandle WATER_DEPTH_COPY = fn("mco_water_depth_copy", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT);
+		private static final MethodHandle WATER_DEPTH_RELEASE = fn("mco_water_depth_release", false, null, JAVA_LONG);
+		private static final MethodHandle POST_PREPARE = fn("mco_post_prepare", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+		private static final MethodHandle POST_SKY = fn("mco_post_sky", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+		private static final MethodHandle POST_COMPOSITE = fn("mco_post_composite", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT);
+		private static final MethodHandle POST_RELEASE = fn("mco_post_release", false, null, JAVA_LONG);
+		private static final MethodHandle DRAW_LIT = fn("mco_draw_lit", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG,
+			JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+	}
+
+	private static final class ReloadCalls {
+		private static final MethodHandle TEXTURE_BYTES = fn("mco_shader_texture_bytes", false, JAVA_LONG, JAVA_LONG);
+		private static final MethodHandle REPLACE = fn("mco_replace", false, null, JAVA_LONG, JAVA_LONG);
+	}
+
+	static void replace(long running, long replacement) {
+		try {
+			ReloadCalls.REPLACE.invokeExact(running, replacement);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static long shaderTextureBytes(long own) {
+		try {
+			return (long) ReloadCalls.TEXTURE_BYTES.invokeExact(own);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
 
 	private static final MethodHandle TL_RESTART = fn("mc_tl_restart", false, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle NEW = fn("mco_new", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
@@ -24,7 +64,7 @@ final class OwnNative {
 		JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle OCC = fn("mco_occ", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
 		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
-	private static final MethodHandle DRAW = fn(OwnTerrain.NATIVE_SHADER ? "mco_draw_lit" : "mco_draw", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG,
+	private static final MethodHandle DRAW = fn("mco_draw", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG,
 		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle QUADS_A = fn("mco_quads_a", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG,
 		JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -563,6 +603,91 @@ final class OwnNative {
 		}
 	}
 
+	static void drawShadow(long own, long encoder, int size, long frame, long fraction, long arena, long sections, long records,
+		long lists, long args, int listCap, long cull, int sectionCount, long atlas, long sampler, float entityRange) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long err = stack.ncalloc(1, 1, 2048);
+			int result = (int) ShaderCalls.SHADOW_DRAW.invokeExact(own, encoder, size, frame, fraction, arena, sections, records, lists, args,
+				listCap, cull, sectionCount, atlas, sampler, entityRange, err, 2048);
+			if (result == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void drawShadowEntity(long own, long vertices, long offset, long indices, long texture, long sampler,
+		int count, int first, int baseVertex, int indexBytes) {
+		try {
+			ShaderCalls.SHADOW_ENTITY.invokeExact(own, vertices, offset, indices, texture, sampler, count, first, baseVertex, indexBytes);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void finishShadow(long own) {
+		try {
+			ShaderCalls.SHADOW_END.invokeExact(own);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void releaseShadow(long own) {
+		try {
+			ShaderCalls.SHADOW_RELEASE.invokeExact(own);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static int copyWaterDepth(long own, long encoder, float min, float max, boolean reflect) {
+		try {
+			return (int) ShaderCalls.WATER_DEPTH_COPY.invokeExact(own, encoder, min, max, reflect ? 1 : 0);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static long preparePost(long own, long color, int flags) {
+		try {
+			return (long) ShaderCalls.POST_PREPARE.invokeExact(own, color, flags);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static boolean drawSky(long own, long enc, long frame, long atlas, long sampler) {
+		try {
+			return (int) ShaderCalls.POST_SKY.invokeExact(own, enc, frame, atlas, sampler) != 0;
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static int compositeWorld(long own, long enc, long color, long depth, long cloudFrame, float day, float seconds, int flags) {
+		try {
+			return (int) ShaderCalls.POST_COMPOSITE.invokeExact(own, enc, color, depth, cloudFrame, day, seconds, flags);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void releasePost(long own) {
+		try {
+			ShaderCalls.POST_RELEASE.invokeExact(own);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void releaseWaterDepth(long own) {
+		try {
+			ShaderCalls.WATER_DEPTH_RELEASE.invokeExact(own);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
 	/** 1 drawn, 0 no render encoder open; throws with the native error otherwise. */
 	/** kind: 0 solid, 1 cutout, 2 flat (probe), 3 translucent; argsOffset: the draw's indirect arguments in args. */
 	static int draw(long own, long enc, int kind, long frame, int frameLength, long arena, long sections, long recs, long lists, long args, long argsOffset,
@@ -601,7 +726,7 @@ final class OwnNative {
 			int r;
 			String e0 = OwnCapture.ON && OwnCapture.active() ? OwnCapture.pre(enc) : null;
 			try {
-				r = (int) DRAW.invokeExact(own, enc, kind, frame, frameLength, arena, sections, recs, lists, args, argsOffset, uniforms, atlas, atlasSampler, light,
+				r = (int) (OwnTerrain.shaderEnabled() ? ShaderCalls.DRAW_LIT : DRAW).invokeExact(own, enc, kind, frame, frameLength, arena, sections, recs, lists, args, argsOffset, uniforms, atlas, atlasSampler, light,
 					lightSampler, indices, err, 2048);
 			} catch (Throwable t) {
 				throw rethrow(t);

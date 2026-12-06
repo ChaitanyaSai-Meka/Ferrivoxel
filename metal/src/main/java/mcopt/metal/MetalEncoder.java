@@ -487,6 +487,10 @@ final class MetalEncoder implements CommandEncoderBackend {
 		return true;
 	}
 
+	void restoreOwnScissor() {
+		if (this.currentPass != null) this.currentPass.restoreScissor();
+	}
+
 	/** The open pass was split by someone outside the backend (MetalBridge.restorePass); false when no pass is open. */
 	boolean restorePass() {
 		if (this.currentPass == null) return false;
