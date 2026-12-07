@@ -72,7 +72,7 @@ public final class ShaderPresetTest {
 		expect(flags, "shader.preset", expected.id());
 		expect(flags, "shadowRes", res);
 		expect(flags, "shadowRange", range);
-		for (String effect : new String[]{"ssr", "godrays", "entityShadows"}) expect(flags, effect, costly);
+		for (String effect : new String[]{"ssr", "godrays", "entityShadows", "ssao"}) expect(flags, effect, costly);
 		for (String effect : new String[]{"shadows", "post", "clouds", "bloom", "waving", "wetness"}) expect(flags, effect, "true");
 	}
 

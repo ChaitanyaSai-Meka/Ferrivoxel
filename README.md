@@ -30,15 +30,17 @@ mcopt.own.shader.preset=balanced
 
 Turn **Video Settings → Improved Transparency** **OFF** for native water and screen-space reflections (SSR).
 
+Version `.2` adds ice and tinted or stained glass SSR, a Fresnel sheen on opaque ice and clear glass, and low Overworld mist at dawn or during local rain. Puddles and wet sheen respect biome precipitation. Placed torches and lanterns preserve block colors, and held light sources illuminate nearby terrain with a warm MakeUp-inspired falloff or a cool soul-light tint. First-person emissive items are lit in dark caves.
+
 | Shader preset | Shadow resolution | Shadow range | SSR, god rays, entity shadows |
 | --- | ---: | ---: | --- |
 | `fast` | 512 | 48 blocks | Off |
 | `balanced` (default) | 1024 | 64 blocks | On |
 | `ultra` | 2048 | 96 blocks | On |
 
-Shadows, post-processing, clouds, bloom, foliage waving, and wetness default to on in all three presets. Override individual settings in the config or with `-Dmcopt.own.<option>=<value>`. Shader options are `shader`, `shader.preset`, `shadows`, `shadowRes`, `shadowRange`, `entityShadows`, `ssr`, `post`, `clouds`, `bloom`, `godrays`, `waving`, and `wetness`. JVM flags override file settings and individual settings override preset defaults.
+Shadows, post-processing, clouds, bloom, foliage waving, and wetness default to on in all three presets. Override individual settings in the config or with `-Dmcopt.own.<option>=<value>`. Shader options are `shader`, `shader.preset`, `shadows`, `shadowRes`, `shadowRange`, `entityShadows`, `ssr`, `post`, `clouds`, `bloom`, `godrays`, `waving`, `wetness`, and `ssao`. **Ambient Occlusion (SSAO)** (`mcopt.own.ssao`) requires post-processing. It defaults to off on Fast and on with six taps on Balanced or eight on Ultra. JVM flags override file settings and individual settings override preset defaults.
 
-Matched rainy scenes on M3 averaged 119.5–119.8 submit FPS at 120 Hz VSync and 1600×1000. With the Balanced shader preset, peak shader texture allocation was **17.30 MiB** (18,137,088 bytes) with shaders enabled and **0 B** with shaders disabled. [Option details and capture setup](START-HERE.md#native-metal-shader)
+In a matched scene on M3, version `.2` averaged 119.3 submit FPS with the Balanced preset at 120 Hz VSync and 1600×1000. With the Balanced shader preset, peak shader texture allocation was **17.30 MiB** (18,137,088 bytes) with shaders enabled and **0 B** with shaders disabled. [Option details and capture setup](START-HERE.md#native-metal-shader)
 
 ## Credits and license
 

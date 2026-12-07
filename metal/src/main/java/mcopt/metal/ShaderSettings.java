@@ -15,7 +15,7 @@ public final class ShaderSettings {
 	public static final String SHADER = "shader", PRESET = "shader.preset";
 	private static final String PREFIX = "mcopt.own.";
 	private static final String[] KEYS = { SHADER, PRESET, "shadows", "shadowRes", "shadowRange", "entityShadows",
-		"ssr", "post", "clouds", "bloom", "godrays", "waving", "wetness" };
+		"ssr", "post", "clouds", "bloom", "godrays", "waving", "wetness", "ssao" };
 	private static final Map<String, String> jvm = new LinkedHashMap<>();
 	private static String untouchedFirstLaunchConfig;
 

@@ -28,6 +28,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.core.BlockPos.MutableBlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.MoonPhase;
 import net.minecraft.client.renderer.GameRenderer;
@@ -36,9 +37,11 @@ import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.util.Util;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
@@ -46,6 +49,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.material.FogType;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
@@ -233,9 +237,10 @@ public final class OwnTerrain {
 	/** Bytes of one quad in the arena. */
 	static final int ARENA_QUAD = COMPACT ? 64 : QUAD_BYTES;
 	private static final int CULL_FRAME_BYTES = 144, BUCKETS = 7;
-	// Vanilla block light uses 0..240. Reserve the upper compact byte values for emissive materials.
+	// Vanilla block light uses 0..240. Reserve the upper compact byte values for native materials.
+	static final int GLOSS_ICE = 241, GLOSS_STAINED_GLASS = 242, GLOSS_CLEAR_GLASS = 243;
 	static final int POROUS_SURFACE = 251, WARM_EMITTER = 252, CYAN_EMITTER = 253, IVORY_EMITTER = 254, LAVA_LIGHT = 255;
-	private static final int SHADOW_OFFSET = 144, SHADOW_FRAME_BYTES = 80, LIGHTING_OFFSET = 80;
+	private static final int SHADOW_OFFSET = 160, SHADOW_FRAME_BYTES = 80, LIGHTING_OFFSET = 80;
 
 	record Shader(boolean enabled, boolean waving, boolean ssr, boolean post, boolean clouds,
 		boolean bloom, boolean godrays, boolean wetness, boolean shadows, boolean foliageTags,
@@ -259,6 +264,13 @@ public final class OwnTerrain {
 
 	// Section workers only read the material-tag flags. Publish the complete set together.
 	private static volatile Shader shader = Shader.from(mcopt.metal.ShaderSettings.current());
+	// Render-thread state only: changing SSAO updates the composite uniform without reloading pipelines.
+	private static int ssaoTaps = ssaoTaps(mcopt.metal.ShaderSettings.current());
+
+	private static int ssaoTaps(java.util.Map<String, String> settings) {
+		if (!Shader.on(settings, "ssao")) return 0;
+		return "ultra".equals(settings.get("shader.preset")) ? 8 : 6;
+	}
 
 	public static boolean shaderEnabled() { return shader.enabled; }
 	public static boolean postEnabled() { return shader.post; }
@@ -605,9 +617,13 @@ public final class OwnTerrain {
 	public static void applyShaderSettings(Minecraft minecraft, java.util.Map<String, String> settings) {
 		Shader previous = shader;
 		Shader next = Shader.from(settings);
-		if (next.equals(previous)) return;
+		if (next.equals(previous)) {
+			ssaoTaps = ssaoTaps(settings);
+			return;
+		}
 		OwnTerrain own = instance;
 		if (own == null) {
+			ssaoTaps = ssaoTaps(settings);
 			shader = next;
 			return;
 		}
@@ -619,6 +635,7 @@ public final class OwnTerrain {
 		MetalBridge.waitIdle(own.encoder);
 		own.releaseShaderResources();
 		OwnNative.replace(own.own, candidate);
+		ssaoTaps = ssaoTaps(settings);
 		shader = next;
 		own.configureShaderScratch();
 		if (rebuild && level != null) {
@@ -823,7 +840,7 @@ public final class OwnTerrain {
 			float shaftStrength = shader.godrays && fog && dimension == 0
 				? this.projectSun(camera, sunX, sunY, sky.rainBrightness, thunder) : 0f;
 			try (MemoryStack stack = MemoryStack.stackPush()) {
-				long frame = stack.nmalloc(16, shaftStrength > 0f ? 128 : 112);
+				long frame = stack.nmalloc(16, shaftStrength > 0f ? 144 : 128);
 				// Use the world pass's full projection and rotation. Its depth is already complete and shader-readable.
 				this.skyInverse.set(this.skyProjection).mul(camera.viewRotationMatrix).invert().getToAddress(frame);
 				MemoryUtil.memPutFloat(frame + 64, (float) (camera.pos.x % 4096));
@@ -847,14 +864,31 @@ public final class OwnTerrain {
 				}
 				MemoryUtil.memPutFloat(frame + 100, camera.fogData != null ? camera.fogData.renderDistanceEnd : 256f);
 				MemoryUtil.memPutFloat(frame + 104, fog ? 1f : 0f);
-				MemoryUtil.memPutFloat(frame + 108, 0f);
+				MemoryUtil.memPutFloat(frame + 108, fog ? ssaoTaps : 0f);
+				float dawnMist = 0f, rainMist = 0f;
+				if (fog && overworld && dimension == 0) {
+					float rain = Math.clamp(1f - sky.rainBrightness, 0f, 1f);
+					float dawn = sunX > 0f ? smoothUnit((sunY + 0.20f) / 0.24f)
+						* (1f - smoothUnit((sunY - 0.09f) / 0.53f)) : 0f;
+					float localRain = rain > 0f ? localRain(camera, rain) : 0f;
+					var world = Minecraft.getInstance().level;
+					if (world != null && (dawn > 0f || localRain > 0f)) {
+						int skyLight = world.getBrightness(net.minecraft.world.level.LightLayer.SKY, cameraBlock(camera));
+						float outdoors = smoothUnit((skyLight - 10f) / 5f);
+						dawnMist = outdoors * dawn * sky.rainBrightness;
+						rainMist = outdoors * localRain;
+					}
+				}
+				MemoryUtil.memPutFloat(frame + 112, dawnMist);
+				MemoryUtil.memPutFloat(frame + 116, rainMist);
+				MemoryUtil.memPutLong(frame + 120, 0L);
 				int flags = (clouds ? 2 : 0) | (fog ? 4 : 0) | (dimension << 3);
 				if (shaftStrength > 0f) {
 					flags |= 32;
-					MemoryUtil.memPutFloat(frame + 112, this.sunClip.x);
-					MemoryUtil.memPutFloat(frame + 116, this.sunClip.y);
-					MemoryUtil.memPutFloat(frame + 120, shaftStrength);
-					MemoryUtil.memPutFloat(frame + 124, sunY);
+					MemoryUtil.memPutFloat(frame + 128, this.sunClip.x);
+					MemoryUtil.memPutFloat(frame + 132, this.sunClip.y);
+					MemoryUtil.memPutFloat(frame + 136, shaftStrength);
+					MemoryUtil.memPutFloat(frame + 140, sunY);
 				}
 				boolean deferGrade = this.deferredWeather != null;
 				if (deferGrade) flags |= 64;
@@ -1244,7 +1278,7 @@ public final class OwnTerrain {
 	}
 
 	/** A meshing worker's translucent layer: vertices in compile order, and the compile's sorted quad order. */
-	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices) {
+	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices, @Nullable OwnQuads quads) {
 		int n = vertices.remaining() / QUAD_BYTES;
 		if (TSTAT) {
 			TS_STORES.increment();
@@ -1259,6 +1293,7 @@ public final class OwnTerrain {
 			} else {
 				MemoryUtil.memCopy(src, dst, (long) n * QUAD_BYTES);
 			}
+			if (quads != null) quads.tagTranslucentCopy(src, dst, n, COMPACT);
 		} finally {
 			this.arenaLock.readLock().unlock();
 		}
@@ -1489,6 +1524,12 @@ public final class OwnTerrain {
 			this.shadowGridSet = false;
 		}
 		this.skyProjection = null;
+		this.wetnessLevel = null;
+		this.wetnessFrame = Long.MIN_VALUE;
+		this.handLightFrame = Long.MIN_VALUE;
+		this.handLevel = 0f;
+		this.handTarget = 0;
+		this.handSide = this.handToSide = this.handFlicker = this.handToFlicker = 0f;
 		this.earlyCompositeDone = this.gradeAfterWeather = false;
 		this.deferredWeather = null;
 		this.deferredWeatherState = null;
@@ -2465,30 +2506,129 @@ public final class OwnTerrain {
 		}
 	}
 
-	/**
-	 * Vanilla's opaque terrain group (solid, cutout) for this frame, into the level's open render pass. False when nothing
-	 * could be drawn (no render encoder open): the caller then lets vanilla draw.
-	 */
-	private static int heldEmission(Item item) {
-		if (item == Items.LAVA_BUCKET) return 15;
+	// Held emitters with no lit default block state, plus the gameplay light levels for portable items.
+	public static int heldEmission(Item item) {
+		if (item == Items.LAVA_BUCKET || item == Items.RESPAWN_ANCHOR || item == Items.CAMPFIRE) return 15;
+		if (item == Items.BLAZE_ROD || item == Items.END_ROD || item == Items.TORCH) return 14;
+		if (item == Items.GLOW_BERRIES || item == Items.AMETHYST_CLUSTER || item == Items.CRYING_OBSIDIAN
+			|| item == Items.SOUL_TORCH || item == Items.SOUL_LANTERN || item == Items.SOUL_CAMPFIRE) return 10;
+		if (item == Items.MAGMA_BLOCK || item == Items.REDSTONE_TORCH) return 7;
 		return item instanceof BlockItem block ? block.getBlock().defaultBlockState().getLightEmission() : 0;
 	}
 
-	private static void writeHandLight(long address) {
-		if (!(Minecraft.getInstance().getCameraEntity() instanceof LivingEntity entity) || entity.isSpectator()) return;
-		Item main = entity.getMainHandItem().getItem(), off = entity.getOffhandItem().getItem();
-		int mainLight = heldEmission(main), offLight = heldEmission(off);
-		int strength = Math.max(mainLight, offLight);
-		if (strength == 0) return;
-		Item source = mainLight >= offLight ? main : off;
-		boolean soul = source == Items.SOUL_TORCH || source == Items.SOUL_LANTERN || source == Items.SOUL_CAMPFIRE;
-		MemoryUtil.memPutFloat(address, soul ? 0.26f : 1.0f);
-		MemoryUtil.memPutFloat(address + 4, soul ? 0.76f : 0.56f);
-		MemoryUtil.memPutFloat(address + 8, soul ? 1.0f : 0.23f);
-		MemoryUtil.memPutFloat(address + 12, strength / 15f);
+	private long handLightFrame = Long.MIN_VALUE;
+	private long handChangeNanos;
+	private int handTarget;
+	private float handLevel, handRadius, handCool;
+	private float handFromLevel, handFromRadius, handFromCool;
+	private float handToRadius;
+	private float handSide, handFromSide, handToSide;
+	private float handFlicker, handFromFlicker, handToFlicker, handFlameGain;
+	private @Nullable Vector3f handOrigin;
+
+	private void writeHandLight(long address, CameraRenderState camera) {
+		if (this.handLightFrame != this.frame) {
+			this.handLightFrame = this.frame;
+			int next = 0;
+			float side = this.handToSide, flicker = this.handToFlicker;
+			if (Minecraft.getInstance().getCameraEntity() instanceof LivingEntity entity && !entity.isSpectator()) {
+				Item main = entity.getMainHandItem().getItem(), off = entity.getOffhandItem().getItem();
+				int mainLight = heldEmission(main), offLight = heldEmission(off);
+				boolean mainWins = mainLight >= offLight;
+				Item source = mainWins ? main : off;
+				int level = Math.max(mainLight, offLight);
+				if (level > 0) {
+					boolean soul = source == Items.SOUL_TORCH || source == Items.SOUL_LANTERN || source == Items.SOUL_CAMPFIRE;
+					next = soul ? -level : level;
+					HumanoidArm hand = mainWins ? entity.getMainArm() : entity.getMainArm().getOpposite();
+					side = hand == HumanoidArm.RIGHT ? 1f : -1f;
+					flicker = soul || source == Items.TORCH || source == Items.LANTERN || source == Items.CAMPFIRE ? 1f : 0f;
+				}
+			}
+			if (next != 0 || this.handLevel > 0f) {
+				long now = System.nanoTime();
+				if (this.handTarget != next || this.handToSide != side || this.handToFlicker != flicker) {
+					this.handChangeNanos = now;
+					this.handFromLevel = this.handLevel;
+					this.handFromCool = this.handLevel == 0f ? (next < 0 ? 1f : 0f) : this.handCool;
+					this.handToRadius = next == 0 ? this.handRadius : Math.abs(next) + (Math.abs(next) <= 12 ? 0.5f : 0f);
+					this.handFromRadius = this.handLevel == 0f ? this.handToRadius : this.handRadius;
+					this.handFromSide = this.handLevel == 0f ? side : this.handSide;
+					this.handFromFlicker = this.handLevel == 0f ? flicker : this.handFlicker;
+					this.handToSide = side;
+					this.handToFlicker = flicker;
+					this.handTarget = next;
+				}
+				float t = Math.clamp((now - this.handChangeNanos) * (1f / 220_000_000f), 0f, 1f);
+				float fade = t * t * (3f - 2f * t);
+				this.handLevel = Math.clamp(Math.fma(Math.abs(next) - this.handFromLevel, fade, this.handFromLevel), 0f, 15f);
+				this.handRadius = Math.fma(this.handToRadius - this.handFromRadius, fade, this.handFromRadius);
+				float toCool = next == 0 ? this.handFromCool : next < 0 ? 1f : 0f;
+				this.handCool = Math.fma(toCool - this.handFromCool, fade, this.handFromCool);
+				this.handSide = Math.fma(this.handToSide - this.handFromSide, fade, this.handFromSide);
+				this.handFlicker = Math.fma(this.handToFlicker - this.handFromFlicker, fade, this.handFromFlicker);
+				if (this.handLevel > 0f) {
+					if (this.handOrigin == null) this.handOrigin = new Vector3f();
+					camera.orientation.transform(this.handOrigin.set(0.31f * this.handSide, -0.24f, -0.34f));
+					this.handFlameGain = 1f;
+					if (this.handFlicker > 0f) {
+						double phase = Math.floorMod(now, 16_000_000_000L) * (Math.TAU / 16_000_000_000.0);
+						this.handFlameGain += this.handFlicker * (float) (0.016 * Math.sin(11 * phase) + 0.010 * Math.sin(23 * phase + 1.6));
+					}
+				}
+			}
+		}
+		if (this.handLevel > 0f) {
+			MemoryUtil.memPutFloat(address, this.handLevel / 15f);
+			MemoryUtil.memPutFloat(address + 8, this.handRadius);
+			MemoryUtil.memPutFloat(address + 12, this.handCool);
+			MemoryUtil.memPutFloat(address + 16, this.handOrigin.x);
+			MemoryUtil.memPutFloat(address + 20, this.handOrigin.y);
+			MemoryUtil.memPutFloat(address + 24, this.handOrigin.z);
+			MemoryUtil.memPutFloat(address + 28, this.handFlameGain);
+		}
 	}
 
-	/** Four float4s shared with OwnLighting in terrain.metal. Use the sky renderer's extracted angles. */
+	private @Nullable MutableBlockPos wetnessCamera;
+	private @Nullable ClientLevel wetnessLevel;
+	private long wetnessFrame = Long.MIN_VALUE;
+	private long wetnessSampleNanos;
+	private float biomeWetness;
+
+	private static float smoothUnit(float value) {
+		float x = Math.clamp(value, 0f, 1f);
+		return x * x * (3f - 2f * x);
+	}
+
+	private MutableBlockPos cameraBlock(CameraRenderState camera) {
+		if (this.wetnessCamera == null) this.wetnessCamera = new MutableBlockPos();
+		return this.wetnessCamera.set(camera.pos.x, camera.pos.y, camera.pos.z);
+	}
+
+	private float localRain(CameraRenderState camera, float rain) {
+		return rain * smoothUnit(this.biomeWetness(camera));
+	}
+
+	private float biomeWetness(CameraRenderState camera) {
+		if (this.wetnessFrame == this.frame) return this.biomeWetness;
+		this.wetnessFrame = this.frame;
+		ClientLevel level = Minecraft.getInstance().level;
+		if (level == null) return 0f;
+		// ClientLevel delegates to the biome with the dimension's sea level, and excludes unloaded chunks.
+		boolean rain = level.getPrecipitationAt(this.cameraBlock(camera)) == Biome.Precipitation.RAIN;
+		long now = System.nanoTime();
+		if (this.wetnessLevel != level) {
+			this.wetnessLevel = level;
+			this.biomeWetness = rain ? 1f : 0f;
+		} else {
+			float step = (now - this.wetnessSampleNanos) * (1f / 1_500_000_000f);
+			this.biomeWetness = Math.clamp(this.biomeWetness + (rain ? step : -step), 0f, 1f);
+		}
+		this.wetnessSampleNanos = now;
+		return this.biomeWetness;
+	}
+
+	/** Five float4s shared with OwnLighting in terrain.metal. Use the sky renderer's extracted angles. */
 	private void writeLighting(long address, CameraRenderState camera) {
 		var level = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState;
 		var sky = level.skyRenderState;
@@ -2501,7 +2641,8 @@ public final class OwnTerrain {
 		MemoryUtil.memPutFloat(address + 4, sunY);
 		MemoryUtil.memPutFloat(address + 8, level.cloudHeight);
 		MemoryUtil.memPutFloat(address + 12, day);
-		MemoryUtil.memPutFloat(address + 16, dimension == 0 ? Math.clamp(1.0f - sky.rainBrightness, 0.0f, 1.0f) : 0f);
+		float rain = dimension == 0 ? Math.clamp(1.0f - sky.rainBrightness, 0.0f, 1.0f) : 0f;
+		MemoryUtil.memPutFloat(address + 16, rain);
 		// Each wind component moves a whole number of 512-block periods in 4096 seconds.
 		MemoryUtil.memPutFloat(address + 20, (Math.floorMod(level.gameTime, 81920) + level.worldPartialTicks) / 20.0f);
 		MemoryUtil.memPutFloat(address + 24, overworldSky ? thunderLevel(level.worldPartialTicks) : -1f - dimension);
@@ -2512,7 +2653,12 @@ public final class OwnTerrain {
 		MemoryUtil.memPutFloat(address + 36, (float) camera.pos.y);
 		MemoryUtil.memPutFloat(address + 40, (float) camera.pos.z);
 		if (shader.post) MemoryUtil.memPutFloat(address + 44, this.postBytes > 0 ? 1f : 0f);
-		writeHandLight(address + 48);
+		writeHandLight(address + 48, camera);
+		if (overworldSky && rain > 0f) {
+			if (shader.wetness) MemoryUtil.memPutFloat(address + 52, this.localRain(camera, rain));
+		} else {
+			this.wetnessLevel = null;
+		}
 	}
 
 	public boolean drawOpaque(CameraRenderState camera, int renderDistance, long fadeMs, GpuSampler sampler, GpuTextureView atlas,

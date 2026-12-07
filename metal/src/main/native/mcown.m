@@ -1302,7 +1302,7 @@ int mco_post_composite(Own *w, Enc *enc, id<MTLTexture> target, id<MTLTexture> d
 		if (reuseBloom) {
 			// The final bloom resolve only reads level 0 after upsampling.
 			id<MTLRenderCommandEncoder> field = ownPostPass(post, cmd, post->levels[1], post->cloudField, false);
-			[field setFragmentBytes:cloudFrame length:112 atIndex:1];
+			[field setFragmentBytes:cloudFrame length:128 atIndex:1];
 			[field drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 			[field endEncoding];
 		}
@@ -1312,10 +1312,10 @@ int mco_post_composite(Own *w, Enc *enc, id<MTLTexture> target, id<MTLTexture> d
 		if (rays) pipeline = shaftPipeline;
 		id<MTLRenderCommandEncoder> render = ownPostPass(post, cmd, target, pipeline, false);
 		if (useDepth) {
-			[render setFragmentBytes:cloudFrame length:112 atIndex:1];
+			[render setFragmentBytes:cloudFrame length:128 atIndex:1];
 			[render setFragmentTexture:depth atIndex:2];
 			if (reuseBloom) [render setFragmentTexture:post->levels[1] atIndex:3];
-			if (rays) [render setFragmentBytes:(const char *) cloudFrame + 112 length:16 atIndex:2];
+			if (rays) [render setFragmentBytes:(const char *) cloudFrame + 128 length:16 atIndex:2];
 		}
 		float frame[4] = {day, seconds, (flags & 64) ? 2.0f : (flags & 1) ? 1.0f : 0.0f, (float) ((flags >> 3) & 3)};
 		[render setFragmentBytes:frame length:sizeof(frame) atIndex:0];
@@ -1458,13 +1458,15 @@ int mco_water_depth_copy(Own *w, Enc *enc, float ndcMin, float ndcMax, int refle
 int mco_draw_lit(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, id<MTLBuffer> arena, id<MTLBuffer> sections, id<MTLBuffer> recs,
 	id<MTLBuffer> lists, id<MTLBuffer> args, int64_t argsOffset, const int64_t *u, id<MTLTexture> atlas, id<MTLSamplerState> atlasSampler, id<MTLTexture> light,
 	id<MTLSamplerState> lightSampler, id<MTLBuffer> indices, char *err, int errCap) {
-	enum { DrawFrameBytes = 80, LightingBytes = 64, ShadowBytes = 80,
+	enum { DrawFrameBytes = 80, LightingBytes = 80, ShadowBytes = 80,
 		ShadowOffset = DrawFrameBytes + LightingBytes, FullFrameBytes = ShadowOffset + ShadowBytes };
 	if (frameLength != ShadowOffset && frameLength != FullFrameBytes) {
 		snprintf(err, errCap, "unexpected native terrain draw frame size: %d", frameLength);
 		return -1;
 	}
 	[enc->render setFragmentBytes:(const char *) frame + DrawFrameBytes length:LightingBytes atIndex:20];
+	// The fragment shader reuses the game's lightmap for virtual block light from held items.
+	if (!(cutout & (1 << 24))) [enc->render setFragmentTexture:light atIndex:17];
 	if (frameLength == FullFrameBytes) {
 		[enc->render setFragmentBytes:(const char *) frame + ShadowOffset length:ShadowBytes atIndex:25];
 		[enc->render setFragmentTexture:w->shadowMap atIndex:19];

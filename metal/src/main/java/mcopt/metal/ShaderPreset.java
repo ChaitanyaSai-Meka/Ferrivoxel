@@ -41,7 +41,7 @@ enum ShaderPreset {
 		flags.putIfAbsent(PREFIX + "shadowRes", Integer.toString(preset.shadowRes));
 		flags.putIfAbsent(PREFIX + "shadowRange", Integer.toString(preset.shadowRange));
 		String enabled = Boolean.toString(preset.costlyEffects);
-		for (String effect : new String[]{"ssr", "godrays", "entityShadows"}) flags.putIfAbsent(PREFIX + effect, enabled);
+		for (String effect : new String[]{"ssr", "godrays", "entityShadows", "ssao"}) flags.putIfAbsent(PREFIX + effect, enabled);
 		for (String effect : new String[]{"shadows", "post", "clouds", "bloom", "waving", "wetness"}) flags.putIfAbsent(PREFIX + effect, "true");
 		return preset;
 	}

@@ -72,7 +72,7 @@ From this extracted directory:
 If executable permissions were lost:
 `chmod +x gradlew tools/release tools/test-m3 tools/build-m3-mac`.
 
-Output: `dist/ferrivoxel-0.3.0-alpha.2-ferrivoxel.1.jar`.
+Output: `dist/ferrivoxel-0.3.0-alpha.2-ferrivoxel.2.jar`.
 The script checks architecture/JDK, runs pure-Java and comparison-tool tests, builds native and Java code,
 then verifies package contents. It does not install mods or modify an instance.
 
@@ -120,6 +120,7 @@ Turn **Video Settings → Improved Transparency** **OFF** for native water and S
 | `mcopt.own.shadowRange` | 48 | 64 | 96 |
 | `mcopt.own.ssr` | false | true | true |
 | `mcopt.own.godrays` | false | true | true |
+| `mcopt.own.ssao` | false | true (6 taps) | true (8 taps) |
 | `mcopt.own.entityShadows` | false | true | true |
 | `mcopt.own.shadows`, `mcopt.own.post`, `mcopt.own.clouds`, `mcopt.own.bloom`, `mcopt.own.waving`, `mcopt.own.wetness` | true | true | true |
 
@@ -127,10 +128,13 @@ Use the keys above in the config, or prefix each key with `-D` in the JVM argume
 
 - `mcopt.own.shader` defaults to false. It requires the native Metal backend and `mcopt.own=true`, supplied by `profile=m3-balanced`.
 - `mcopt.own.shadows` controls the directional shadow map. `mcopt.own.entityShadows` also requires shadows. Shadow resolution is rounded down to a power of two in 512–2048, and shadow range is a half-extent in blocks clamped to 32–160.
-- `mcopt.own.ssr` controls screen-space water reflections on the classic transparency path. `mcopt.own.waving` requires the quad-record path (`mcopt.own.mesh.qrec=true`).
-- `mcopt.own.post` controls fullscreen grading and atmospheric fog. `mcopt.own.clouds`, `mcopt.own.bloom`, and `mcopt.own.godrays` require post-processing. `mcopt.own.wetness` controls rain darkening and puddle sheen independently of post-processing.
+- `mcopt.own.ssr` controls screen-space reflections on the classic transparency path for water, translucent ice, stained glass and panes, and tinted glass. Packed and blue ice plus clear glass use a Fresnel sheen. `mcopt.own.waving` requires the quad-record path (`mcopt.own.mesh.qrec=true`).
+- `mcopt.own.post` controls fullscreen grading and atmospheric fog. `mcopt.own.clouds`, `mcopt.own.bloom`, and `mcopt.own.godrays` require post-processing.
+- **Ambient Occlusion (SSAO)** in **Ferrivoxel Shaders…** updates `mcopt.own.ssao` live. It uses scene depth for contact shading and requires post-processing.
+- The Overworld composite adds low, height-weighted valley mist at dawn and during local rain, with a camera-skylight check for caves. `mcopt.own.wetness` controls rain darkening and puddle sheen separately and uses local biome precipitation.
+- Placed block light uses a warm-white palette that preserves block colors. MakeUp-inspired dynamic light from held torches, lanterns, and other emitters tapers smoothly into darkness, and first-person emissive items remain lit.
 
-The balanced shader was verified at 120 Hz VSync on an Apple M3 with 8 GB of unified memory, macOS 15.8.1, a 4 GiB Java heap, and a 1600×1000 framebuffer at render distance 17 and simulation distance 12. Peak shader texture allocation was **17.30 MiB** (18,137,088 bytes), with **0 B** for shader textures when disabled. In matched 12-second rainy scenes, FrameLog recorded 119.5 submit FPS (9.80 ms p99) over a jungle valley and 119.8 submit FPS (9.30 ms p99) on rainy ground. FrameLog measures frame submissions, and performance will vary with the scene and settings.
+The balanced shader was verified at 120 Hz VSync on an Apple M3 with 8 GB of unified memory, macOS 15.8.1, a 4 GiB Java heap, and a 1600×1000 framebuffer at render distance 17 and simulation distance 12. Peak shader texture allocation was **17.30 MiB** (18,137,088 bytes), with **0 B** for shader textures when disabled. In a matched 12-second architectural scene, version `.2` recorded 119.3 submit FPS and a 9.32 ms p99. FrameLog measures frame submissions, and performance will vary with the scene and settings.
 
 ## Verify Metal
 
@@ -200,7 +204,7 @@ Do not install over an existing instance or overwrite worlds. Report measurement
 
 Upstream: https://github.com/noahdunnagan/mcopt
 Pinned commit: 7b1d0fb49b4aa03f0a8ebd31a42f93c5fa1cbc6c.
-Fork version: 0.3.0-alpha.2-ferrivoxel.1. See LICENSE, NOTICE, UPSTREAM-README.md and RESEARCH.md.
+Fork version: 0.3.0-alpha.2-ferrivoxel.2. See LICENSE, NOTICE, UPSTREAM-README.md and RESEARCH.md.
 
 ## MakeUp Ultra Fast 9.6 block damage milestone
 

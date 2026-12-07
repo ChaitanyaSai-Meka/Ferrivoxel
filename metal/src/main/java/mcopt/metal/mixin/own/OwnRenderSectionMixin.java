@@ -1,6 +1,8 @@
 package mcopt.metal.mixin.own;
 
 import java.nio.ByteBuffer;
+import mcopt.metal.own.OwnQuadHolder;
+import mcopt.metal.own.OwnQuads;
 import mcopt.metal.own.OwnTerrain;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
@@ -50,6 +52,7 @@ abstract class OwnRenderSectionMixin {
 		CallbackInfoReturnable<Boolean> cir) {
 		OwnTerrain own = OwnTerrain.get();
 		if (own == null || !OwnTerrain.takes(layer) || key.getSectionDraw(layer) == null) return;
+		OwnQuads quads = key instanceof OwnQuadHolder holder ? holder.mcopt$quads() : null;
 		if (layer == ChunkSectionLayer.TRANSLUCENT) {
 			if (indexBuffer == null) return;  // (vanilla always sorts translucent quads)
 			if (vertexBuffer == null) {
@@ -58,11 +61,10 @@ abstract class OwnRenderSectionMixin {
 				cir.setReturnValue(true);
 				return;
 			}
-			own.storeTranslucent(key, vertexBuffer, indexBuffer);
+			own.storeTranslucent(key, vertexBuffer, indexBuffer, quads);
 		} else {
 			if (vertexBuffer == null) return;
 			// -Dmcopt.own.mesh: our mesher's quads (the MeshData is a placeholder)
-			mcopt.metal.own.OwnQuads quads = key instanceof mcopt.metal.own.OwnQuadHolder h ? h.mcopt$quads() : null;
 			if (quads != null) {
 				own.storeQuads(key, layer, quads.layers[layer == ChunkSectionLayer.SOLID ? 0 : 1]);
 				own.storeTieGroups(key, quads.groups());  // (-Dmcopt.own.mesh.tieGroups; the same array for both layers' calls)

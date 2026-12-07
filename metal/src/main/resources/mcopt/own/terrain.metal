@@ -1552,6 +1552,7 @@ struct VOut {
 #ifdef OWN_NATIVE_SHADER
 	float4 relativePosAndSky [[function_constant(F_VARY)]];
 	float2 blockLightAndWaterTint [[function_constant(F_VARY)]];
+	half3 materialTint [[function_constant(F_VARY)]];
 #endif
 	float sphericalVertexDistance [[function_constant(F_VARY)]];
 	float cylindricalVertexDistance [[function_constant(F_RICH)]];
@@ -1813,6 +1814,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	if (F_VARY) {
 		o.relativePosAndSky = float4(0.0);
 		o.blockLightAndWaterTint = float2(0.0);
+		o.materialTint = half3(0.0h);
 	}
 #endif
 	uint quadStart, meta, base;
@@ -2002,9 +2004,13 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	o.pos.y = -o.pos.y;  // the backend's row order (SPIRV-Cross flip_vert_y)
 	if (F_POSONLY) return o;
 #ifdef OWN_NATIVE_SHADER
-	// Opaque materials: -1 for porous surfaces, 0 for ordinary terrain, 1 for lava, then emissive tints.
+	// -2 ice, -3 colored glass, -4 clear glass. Positive translucent values remain the water heuristic.
 	float material = 0.0;
-	if (TRANSLUCENT) {
+	if (v.uv2.x >= 241 && v.uv2.x <= 243) {
+		material = float(239 - v.uv2.x);
+		v.uv2.x = short((v.uv2.y & 15) << 4);
+		v.uv2.y &= 240;
+	} else if (TRANSLUCENT) {
 		material = saturate((float(max(v.color.g, v.color.b)) - float(v.color.r)) / 60.0);
 	} else if (v.uv2.x >= 251) {
 		if (v.uv2.x == 255) {
@@ -2018,6 +2024,7 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	}
 	o.relativePosAndSky = float4(pos, saturate(float(v.uv2.y) / 240.0));
 	o.blockLightAndWaterTint = float2(saturate(float(v.uv2.x) / 240.0), material);
+	o.materialTint = half3(float3(v.color.rgb) / 255.0);
 #endif
 #ifdef OWN_TPROBE
 	// (-Dmcopt.own.tprobe, measurement only, translucent draw only: 1 position-only work, 4 constant colour / no lightmap / no fog
@@ -2039,7 +2046,23 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	}
 	o.sphericalVertexDistance = length(pos);
 	float2 luv = clamp(float2(int2(v.uv2)) / 256.0 + 0.5 / 16.0, float2(0.5 / 16.0), float2(15.5 / 16.0));
+#ifdef OWN_NATIVE_SHADER
+	if (VS_MODE == 1) {
+		putColor(o, float4(v.color) / 255.0);
+	} else {
+		float4 light = lightmap.sample(lightSampler, luv, level(0.0));
+		if (!TRANSLUCENT) {
+			float block = o.blockLightAndWaterTint.x;
+			float warm = smoothstep(0.0, 0.14, light.r - light.b) * smoothstep(0.10, 0.50, block);
+			float dominant = smoothstep(0.40, 0.94, block);
+			float luma = dot(light.rgb, float3(0.2126, 0.7152, 0.0722));
+			light.rgb = mix(light.rgb, float3(luma), max(warm, dominant));
+		}
+		putColor(o, float4(v.color) / 255.0 * light);
+	}
+#else
 	putColor(o, VS_MODE == 1 ? float4(v.color) / 255.0 : float4(v.color) / 255.0 * lightmap.sample(lightSampler, luv, level(0.0)));
+#endif
 	o.texCoord0 = float2(v.uv0);
 #ifdef OWN_TPROBE
 	if (TRANSLUCENT && OWN_TPROBE == 5) {
@@ -2369,9 +2392,10 @@ struct OwnLighting {
 	float4 sunCloudAndDay; // sun X/Y, world-space cloud height, day factor
 	float4 weatherTimeSkyAir; // rain, wave time, thunder or -1/-2/-3 for other/Nether/End, medium
 	float4 cameraWorld;
-	float4 handLight; // RGB tint and normalized block emission.
+	float4 localLight; // handheld level, local rain wetness, handheld radius, cool tint blend
+	float4 handOrigin; // camera-relative source position, flame modulation
 };
-static_assert(sizeof(OwnLighting) == 64 && alignof(OwnLighting) == 16, "OwnTerrain lighting layout");
+static_assert(sizeof(OwnLighting) == 80 && alignof(OwnLighting) == 16, "OwnTerrain lighting layout");
 
 constant bool OWN_WATER = CUTOUT && CUTOUT_LIMIT < 0.2;
 
@@ -2637,6 +2661,10 @@ static float3 ownFilmic(float3 color) {
 	return saturate(color * (curve / max(level, 1e-5)) + (color - luma) * vibrance);
 }
 
+static float3 ownCreamLight(float level) {
+	return mix(float3(1.0, 0.84, 0.66), float3(1.0, 0.91, 0.78), smoothstep(0.44, 0.96, level));
+}
+
 static float3 ownLightGain(float3 color, float3 gain, float weight) {
 	float peak = max(max(color.r, color.g), color.b);
 	// Give pale blocks room for saturated highlights without clipping their texture.
@@ -2655,22 +2683,25 @@ static float2 ownReflectionUV(float4 clip) {
 	return clip.xy * (0.5 / clip.w) + 0.5;
 }
 
-static float4 ownTraceWater(float3 relative, float3 direction, float3 normal, constant Terrain &terrain,
-	constant Projection &projection, depth2d<float, access::read> depth, texture2d<float> opaque) {
+static float4 ownTraceReflection(float3 relative, float3 direction, float3 normal, constant Terrain &terrain,
+	constant Projection &projection, depth2d<float, access::read> depth, texture2d<float> opaque, bool water) {
 	float4 viewDirection = terrain.ModelViewMat * float4(direction, 0.0);
-	float away = smoothstep(0.006, 0.24, -viewDirection.z);
-	if (away == 0.0 || direction.y <= 0.005) return float4(0.0);
+	float away = water ? smoothstep(0.006, 0.24, -viewDirection.z) : 1.0;
+	if (water && (away == 0.0 || direction.y <= 0.005)) return float4(0.0);
 
-	float4 start = projection.ProjMat * (terrain.ModelViewMat * float4(relative + normal * 0.019, 1.0));
+	float4 start = projection.ProjMat * (terrain.ModelViewMat * float4(relative + normal * (water ? 0.019 : 0.035), 1.0));
 	float4 delta = projection.ProjMat * viewDirection;
 	float2 size = float2(depth.get_width(), depth.get_height());
 	float previous = 0.0;
-	bool clearBefore = true;
-	for (int i = 1; i <= 16; i++) {
-		float step = float(i) * (1.0 / 16.0);
+	bool clearBefore = water;
+	int steps = water ? 16 : 12;
+	for (int i = 1; i <= steps; i++) {
+		float step = float(i) / float(steps);
 		// Dense contact samples followed by growing steps across the lake.
-		float along = 0.055 + step * step * (6.0 + 76.0 * step);
+		float along = water ? 0.055 + step * step * (6.0 + 76.0 * step)
+			: 0.045 + step * step * (3.8 + 42.0 * step);
 		float4 clip = start + delta * along;
+		if (!water && clip.w < 0.075) break;
 		float2 uv = ownReflectionUV(clip);
 		float2 border = min(uv, 1.0 - uv);
 		if (min(border.x, border.y) <= 0.0 || clip.w <= 0.0) break;
@@ -2690,12 +2721,15 @@ static float4 ownTraceWater(float3 relative, float3 direction, float3 normal, co
 			float2 hitUV = ownReflectionUV(hit);
 			float hitDepth = depth.read(uint2(clamp(hitUV * size, float2(0), size - 1.0)));
 			float gap = ownViewDepth(hit.z / hit.w, projection) - ownViewDepth(hitDepth, projection);
-			float tolerance = 0.15 + min(1.27, 0.028 * high);
-			if (hitDepth > 0.0 && gap >= 0.0 && gap < tolerance) {
+			float tolerance = water ? 0.15 + min(1.27, 0.028 * high) : 0.095 + min(0.42, 0.016 * high);
+			float separation = high * dot(direction, normal);
+			if (hitDepth > 0.0 && gap >= 0.0 && gap < tolerance && (water || separation > 0.043)) {
 				float2 edge = min(hitUV, 1.0 - hitUV);
 				float confidence = away * smoothstep(0.007, 0.10, min(edge.x, edge.y))
 					* smoothstep(0.045, 0.46, high) * (1.0 - smoothstep(41.0, 82.0, high))
 					* (1.0 - smoothstep(tolerance * 0.52, tolerance, gap));
+				if (!water) confidence *= smoothstep(0.043, 0.24, separation)
+					* smoothstep(0.085, 0.45, hit.w) * (1.0 - smoothstep(26.0, 46.0, high));
 				return float4(opaque.sample(ownReflectionSampler, hitUV).rgb, confidence);
 			}
 		}
@@ -2710,6 +2744,7 @@ static float4 ownTraceWater(float3 relative, float3 direction, float3 normal, co
 fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]], constant Terrain &t [[buffer(23)]], constant Fog &fog [[buffer(24)]],
 #ifdef OWN_NATIVE_SHADER
 	constant OwnLighting &lighting [[buffer(20)]],
+	texture2d<float> handheldLightmap [[texture(17)]],
 #ifdef OWN_NATIVE_SHADOWS
 	constant ShadowLighting &shadow [[buffer(25)]],
 	depth2d<float> shadowMap [[texture(19)]], sampler shadowSampler [[sampler(13)]],
@@ -2750,7 +2785,7 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	float footprint = OWN_WATER ? sqrt(max(dot(acrossX.xz, acrossX.xz), dot(acrossY.xz, acrossY.xz))) : 0.0;
 #ifdef OWN_WETNESS
 	float2 blockSlope = float2(0.0);
-	if (!OWN_WATER && lighting.weatherTimeSkyAir.w > 0.5 && lighting.weatherTimeSkyAir.x > 0.0) {
+	if (!OWN_WATER && lighting.weatherTimeSkyAir.w > 0.5 && lighting.localLight.y > 0.0) {
 		// Evaluate derivatives before alpha discard and before the per-fragment skylight branch.
 		float2 slope = float2(dfdx(in.blockLightAndWaterTint.x), dfdy(in.blockLightAndWaterTint.x));
 		float det = acrossX.x * acrossY.z - acrossX.z * acrossY.x;
@@ -2800,7 +2835,14 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	float3 directTint = mix(float3(0.12, 0.24, 0.40), float3(0.79, 0.73, 0.51), day);
 	directTint += twilight * float3(0.14, 0.035, -0.06);
 	float visible = F_RICH ? in.chunkVisibility : 1.0;
-	color.rgb = ownLightGain(color.rgb, fill + direct * directTint - 1.0, sky * visible);
+	float blockLight = in.blockLightAndWaterTint.x;
+	float3 skyGain = fill + direct * directTint;
+	if (!OWN_WATER) {
+		// Local lamps win over the moon's blue cast without changing the ambient brightness.
+		float lamp = smoothstep(0.38, 0.89, blockLight);
+		skyGain = mix(skyGain, float3(ownLuma(skyGain)), lamp * (1.0 - day));
+	}
+	color.rgb = ownLightGain(color.rgb, skyGain - 1.0, sky * visible);
 
 	if (CUTOUT && CUTOUT_LIMIT > 0.2) {
 		float scatter = saturate(dot(-view, lightDir));
@@ -2809,7 +2851,6 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		color.rgb = ownLightGain(color.rgb, float3(0.43, 0.30, 0.06), backlight);
 	}
 
-	float blockLight = in.blockLightAndWaterTint.x;
 	float environment = lighting.weatherTimeSkyAir.z;
 	if (!OWN_WATER && environment < -1.5) {
 		float3 diffuse = albedo.rgb;
@@ -2846,50 +2887,61 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	float snowCap = nightExposure * whiteSurface * (1.0 - 0.82 * warmLocal);
 	color.rgb *= mix(float3(1.0), float3(0.51, 0.56, 0.63), snowCap);
 	float sunSuppression = 1.0 - day * sky * (0.68 + 0.24 * direct);
-	float squaredLight = blockLight * blockLight;
-	float torch = mix(squaredLight, blockLight, 0.13) * sunSuppression;
-	const float3 amber = float3(1.0, 0.57, 0.26);
+	float effectiveBlockLight = blockLight;
+	float handheldTint = 0.0;
+	float source = lighting.localLight.x;
+	float radius = lighting.localLight.z;
+	if (source > 0.0 && radius > 0.0 && distanceSquared < (radius + 0.55) * (radius + 0.55)) {
+		float3 toHand = lighting.handOrigin.xyz - relative;
+		float distance = length(toHand);
+		float facing = saturate(dot(normal, toHand) / max(distance, 0.04));
+		float radial = 1.0 - smoothstep(1.0, radius, distance);
+		// Keep a bright core, then taper the mid-range into the cave ambient.
+		radial *= 0.83 + 0.17 * radial;
+		float held = saturate(source * lighting.handOrigin.w) * radial * mix(0.32, 1.0, facing);
+		if (held > blockLight) {
+			float weight = visible * sunSuppression;
+			effectiveBlockLight = mix(blockLight, held, weight);
+			handheldTint = lighting.localLight.w * smoothstep(0.0, 0.24, effectiveBlockLight - blockLight);
+			constexpr sampler lightmapLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+			float skyRow = (in.relativePosAndSky.w * 15.0 + 0.5) / 16.0;
+			float placedUV = (blockLight * 15.0 + 0.5) / 16.0;
+			float heldUV = (effectiveBlockLight * 15.0 + 0.5) / 16.0;
+			float placed = ownLuma(handheldLightmap.sample(lightmapLinear, float2(placedUV, skyRow), level(0.0)).rgb);
+			float virtualLight = ownLuma(handheldLightmap.sample(lightmapLinear, float2(heldUV, skyRow), level(0.0)).rgb);
+			float3 material = OWN_WATER ? albedo.rgb : albedo.rgb * float3(in.materialTint);
+			float3 cool = float3(0.69, 0.95, 1.0);
+			float3 gold = mix(float3(1.0, 0.85, 0.69), float3(1.0, 0.90, 0.77), smoothstep(0.36, 0.90, held));
+			if (!OWN_WATER) {
+				float materialLuma = ownLuma(material);
+				float local = smoothstep(0.01, 0.22, effectiveBlockLight - blockLight) * smoothstep(0.005, 0.04, materialLuma);
+				color.rgb = mix(color.rgb, material * (ownLuma(color.rgb) / max(materialLuma, 1e-4)), local);
+			}
+			color.rgb += material * max(0.0, virtualLight - placed) * mix(gold / ownLuma(gold), cool, lighting.localLight.w);
+		}
+	}
+	float torch = mix(effectiveBlockLight * effectiveBlockLight, effectiveBlockLight, 0.13) * sunSuppression;
 	if (!OWN_WATER) {
-		// Shape the warm pool independently of vanilla's uniform lightmap lift.
+		// Apply cream-colored light to the tinted material so the hue and texel contrast survive.
 		float warmth = torch * visible;
 		float fringe = blockLight * (1.0 - blockLight) * sunSuppression * visible;
-		color.rgb *= 1.0 - fringe * 0.54;
-		color.rgb = ownLightGain(color.rgb, float3(0.32, 0.018, -0.39), warmth);
-		float bounce = 0.33 * warmth * (1.0 - 0.63 * saturate(ownLuma(color.rgb)));
-		float surfaceLuma = ownLuma(albedo.rgb);
-		color.rgb += mix(albedo.rgb, float3(surfaceLuma), 0.32) * amber * bounce;
-		// Strong block light warms low-saturation rock without raising the whole night scene.
-		float chroma = ownPeak(albedo.rgb) - min(albedo.r, min(albedo.g, albedo.b));
-		float neutralRock = (1.0 - smoothstep(0.055, 0.24, chroma)) * (1.0 - smoothstep(0.30, 0.65, surfaceLuma));
-		float nearby = smoothstep(0.54, 0.98, blockLight) * warmth * neutralRock;
-		color.rgb += (albedo.rgb + 0.035) * float3(0.44, 0.135, 0.015) * nearby;
+		float3 cream = mix(ownCreamLight(effectiveBlockLight), float3(0.80, 0.96, 1.0), handheldTint);
+		color.rgb *= 1.0 - 0.24 * fringe;
+		color.rgb = ownLightGain(color.rgb, cream * 1.24 - 1.0, warmth);
 	} else {
 		// Preserve the water path's original block-light response.
-		torch = mix(squaredLight, blockLight, 0.23) * sunSuppression;
+		torch = mix(blockLight * blockLight, blockLight, 0.23) * sunSuppression;
 		const float3 waterAmber = float3(1.0, 0.56, 0.23);
 		color.rgb = ownLightGain(color.rgb, waterAmber * 1.12 - 0.43, torch * visible);
 		color.rgb *= 1.0 - 0.22 * torch * visible;
 		color.rgb += albedo.rgb * waterAmber * (0.26 * torch * visible) * (1.0 - 0.68 * saturate(ownLuma(color.rgb)));
 	}
-	if (lighting.handLight.w > 0.0 && distanceSquared < 151.0) {
-		float3 toHand = -relative - float3(0.0, 0.25, 0.0);
-		float d2 = dot(toHand, toHand);
-		float facing = saturate(dot(normal, toHand) * rsqrt(max(0.025, d2)));
-		float distanceToHand = sqrt(d2);
-		float window = saturate(1.0 - distanceToHand * (1.0 / 12.0));
-		float falloff = window * window / (1.0 + 0.25 * distanceToHand + 0.08 * d2);
-		// Broaden the pool beyond two blocks while retaining the lower peak next to the source.
-		float shoulder = 1.0 + 0.82 * smoothstep(2.0, 5.0, distanceToHand);
-		float energy = 1.24 * lighting.handLight.w * falloff * shoulder * (0.34 + 0.66 * facing) * visible * sunSuppression;
-		energy /= 1.0 + 0.48 * energy;
-		color.rgb += albedo.rgb * lighting.handLight.rgb * energy * (1.0 - 0.68 * saturate(ownLuma(color.rgb)));
-	}
 
 #ifdef OWN_WETNESS
-	if (!OWN_WATER && air > 0.5 && rain > 0.0) {
+	if (!OWN_WATER && air > 0.5 && lighting.localLight.y > 0.0) {
 		// Only level-15 skylight is directly exposed. The interpolation feathers the boundary.
-		float wet = rain * smoothstep(0.95, 1.0, in.relativePosAndSky.w) * visible;
-		if (wet > 0.0 && in.blockLightAndWaterTint.y < 0.5) {
+		float wet = lighting.localLight.y * smoothstep(0.95, 1.0, in.relativePosAndSky.w) * visible;
+		if (wet > 0.0 && in.blockLightAndWaterTint.y >= -1.0 && in.blockLightAndWaterTint.y < 0.5) {
 			float luma = ownLuma(color.rgb);
 			bool porous = in.blockLightAndWaterTint.y < -0.5;
 			color.rgb = max(float3(0.0), mix(float3(luma), color.rgb, 1.0 + wet * (porous ? 0.23 : 0.09)))
@@ -2937,7 +2989,7 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 					float3 toLamp = normalize(float3(local.x, 0.43, local.y));
 					float glint = saturate(ownGgx(ripple, view, toLamp, mix(0.34, 0.17, puddle)));
 					float localLight = smoothstep(0.42, 0.96, blockLight) * mix(0.46, 1.0, 1.0 - day);
-					color.rgb += float3(1.0, 0.61, 0.26) * wet * localLight * puddle * (0.055 * fresnel + 0.21 * glint);
+					color.rgb += ownCreamLight(blockLight) * wet * localLight * puddle * (0.055 * fresnel + 0.21 * glint);
 				}
 			}
 		}
@@ -2951,6 +3003,77 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		fogMix = fullscreenFog ? 0.0 : ownAirFog(relative, lighting.cameraWorld.y, fog.FogRenderDistanceEnd, sun, rain, storm);
 	}
 	float material = in.blockLightAndWaterTint.y;
+	if (material < -1.5) {
+		bool ice = material > -2.5;
+		bool clearGlass = material < -3.5;
+		float3 glossyNormal = normal;
+		if (ice && distanceSquared < 3600.0) {
+			// Project onto the dominant face so both the cap and the sides keep stationary crystals.
+			float3 world = relative + fmod(lighting.cameraWorld.xyz, 512.0);
+			float3 axis = abs(normal);
+			bool cap = axis.y >= max(axis.x, axis.z);
+			bool sideX = axis.x > axis.z;
+			float2 face = cap ? world.xz : sideX ? world.zy : world.xy;
+			float2 gradient = ownWaterNoise(face * 2.25).yz;
+			float3 grain = cap ? float3(gradient.x, 0.0, gradient.y)
+				: sideX ? float3(0.0, gradient.y, gradient.x) : float3(gradient, 0.0);
+			float3 perturbation = grain - normal * dot(normal, grain);
+			float sampleWidth = max(length(acrossX), length(acrossY));
+			float detail = (1.0 - smoothstep(0.07, 0.27, sampleWidth)) * (1.0 - smoothstep(900.0, 3600.0, distanceSquared));
+			glossyNormal = normalize(normal + perturbation * (0.026 * detail));
+		}
+		float3 reflected = reflect(-view, glossyNormal);
+		float rim = 1.0 - saturate(dot(glossyNormal, view));
+		float rim2 = rim * rim;
+		float f0 = ice ? 0.047 : 0.04;
+		float fresnel = f0 + (1.0 - f0) * rim2 * rim2 * rim;
+		float3 reflectedColor = float3(0.0);
+		float skyExposure = 0.0;
+		if (air > 0.5 && sky > 0.0) {
+			skyExposure = sky * (0.28 + 0.72 * sky);
+			reflectedColor = ownWeatherSky(reflected, sun, day, rain, storm);
+#ifdef OWN_REFLECTION_CLOUDS
+			if (fresnel > 0.23 && reflected.y > 0.06 && distanceSquared < 3600.0) {
+				float3 cloudOrigin = float3(fmod(lighting.cameraWorld.x, 4096.0), lighting.cameraWorld.y,
+					fmod(lighting.cameraWorld.z, 4096.0)) + relative;
+				float3 clouded = ownCumulus(reflectedColor, reflected, sun, day, 1.0 - rain, cloudOrigin,
+					lighting.weatherTimeSkyAir.y, lighting.sunCloudAndDay.z);
+				reflectedColor = mix(reflectedColor, clouded, smoothstep(0.23, 0.38, fresnel));
+			}
+#endif
+		} else if (environment < -1.5) {
+			skyExposure = 0.14;
+			reflectedColor = environment < -2.5 ? float3(0.13, 0.061, 0.22) : fog.FogColor.rgb;
+		}
+		float3 reflectionLight = reflectedColor * skyExposure;
+		float presence = skyExposure;
+#ifdef OWN_NATIVE_SSR
+		if (OWN_SSR && !clearGlass && hasReflection != 0 && fresnel > 0.048 && distanceSquared < 6400.0) {
+			float4 hit = ownTraceReflection(relative, reflected, normal, t, projection, opaqueDepth, opaqueColor, false);
+			float strength = hit.a * (1.0 - smoothstep(3600.0, 6400.0, distanceSquared)) * smoothstep(0.048, 0.075, fresnel);
+			reflectionLight = mix(reflectionLight, hit.rgb, strength);
+			presence = mix(presence, 1.0, strength);
+		}
+#endif
+		float3 sheenTint = ice ? float3(0.86, 0.95, 1.0)
+			: clearGlass ? float3(1.0) : mix(float3(1.0), saturate(albedo.rgb * 1.35 + 0.31), 0.38);
+		reflectionLight *= sheenTint;
+		float glint = saturate(ownGgx(glossyNormal, view, lightDir, ice ? 0.13 : 0.088) * 0.12
+			* smoothstep(0.955, 0.999, dot(lightDir, reflected))) * clearLight * skyExposure;
+		float3 sparkle = mix(float3(0.56, 0.67, 0.92), float3(1.0, 0.91, 0.77), day) * glint * visible;
+		float weight = fresnel * visible * (ice ? 0.76 : clearGlass ? 0.22 : 0.66);
+		if (OWN_WATER && !clearGlass) {
+			// Blend reflection coverage with the existing glass/ice alpha without whitening head-on views.
+			float baseAlpha = color.a * (1.0 - weight * presence);
+			float alpha = baseAlpha + weight * presence;
+			color.rgb = (color.rgb * baseAlpha + reflectionLight * weight + sparkle) / max(alpha, 1e-4);
+			color.a = alpha;
+		} else {
+			// The original cutout discard already ran. Leave the clear window interiors and borders intact.
+			color.rgb = color.rgb * (1.0 - weight * presence) + reflectionLight * weight + sparkle;
+		}
+	}
+
 	bool emissiveBlock = !OWN_WATER && material >= 1.5;
 	if (!OWN_WATER && material > 0.5 && !emissiveBlock) {
 		float heat = smoothstep(0.39, 0.71, ownLuma(albedo.rgb));
@@ -3079,7 +3202,7 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 #ifdef OWN_NATIVE_SSR
 		if (OWN_SSR && hasReflection != 0 && fresnel > 0.042 && dist < 132.0) {
 			float3 traceNormal = normalize(mix(normal, ripple, 0.70));
-			float4 hit = ownTraceWater(relative, reflect(-view, traceNormal), normal, t, projection, opaqueDepth, opaqueColor);
+			float4 hit = ownTraceReflection(relative, reflect(-view, traceNormal), normal, t, projection, opaqueDepth, opaqueColor, true);
 			float fade = (1.0 - smoothstep(70.0, 132.0, dist)) * fogTransmission
 				* smoothstep(0.042, 0.079, fresnel);
 			reflection = mix(reflection, hit.rgb, hit.a * fade);
@@ -3373,9 +3496,10 @@ struct OwnCloudFrame {
 	float4x4 inverseViewProjection;
 	float4 cameraAndTime;
 	float4 sunHeightClear; // sun X/Y, cloud world height, clear-sky factor
-	float4 atmosphere; // thunder, draw distance, atmosphere active
+	float4 atmosphere; // thunder, draw distance, atmosphere active, SSAO taps
+	float4 valleyMist; // outdoor dawn and local rain strengths
 };
-static_assert(sizeof(OwnCloudFrame) == 112, "OwnCloudFrame layout");
+static_assert(sizeof(OwnCloudFrame) == 128, "OwnCloudFrame layout");
 
 // Overwrite the spent 1/8-resolution bloom level with weighted cloud shape and coverage.
 fragment float4 own_post_cloud_field(OwnPostVertex in [[stage_in]], constant OwnCloudFrame &deck [[buffer(1)]]) {
@@ -3435,6 +3559,95 @@ static float3 ownSunShafts(float2 pixel, depth2d<float, access::read> depth, flo
 	return tint * (0.225 * shafts * fade * sun.z);
 }
 
+// Local geometry is reconstructed in camera-relative axes using the inverse view-projection.
+// Angles and lengths are the same as in view space, and fog can reuse the same reconstructed point.
+static float3 ownDepthOffset(float4 hit, float3 center, float4 dx, float4 dy, float4 dz, float2 offset, float depthDelta) {
+	float4 sampleHit = hit + dx * offset.x + dy * offset.y + dz * depthDelta;
+	return sampleHit.xyz / max(sampleHit.w, 1e-7) - center;
+}
+
+static float ownContactAO(depth2d<float, access::read> depth, uint2 pixel, float z,
+	float4 hit, constant OwnCloudFrame &frame) {
+	if (z <= 1e-7 || hit.w <= 0.0) return 1.0; // Reverse-Z clears the sky to zero.
+	float3 center = hit.xyz / hit.w;
+	float distance2 = dot(center, center);
+	if (distance2 >= 48.0 * 48.0) return 1.0;
+	int2 size = int2(depth.get_width(), depth.get_height());
+	int2 pos = int2(pixel);
+	if (any(pos < 1) || any(pos >= size - 1)) return 1.0;
+
+	constant float4x4 &inverse = frame.inverseViewProjection;
+	float4 dx = inverse[0] * (2.0 / float(size.x));
+	float4 dy = inverse[1] * (2.0 / float(size.y));
+	float4 dz = inverse[2];
+	float left = depth.read(pixel - uint2(1, 0));
+	float right = depth.read(pixel + uint2(1, 0));
+	float above = depth.read(pixel - uint2(0, 1));
+	float below = depth.read(pixel + uint2(0, 1));
+	bool useRight = right > 0.0 && (left <= 0.0 || abs(right - z) <= abs(left - z));
+	bool useBelow = below > 0.0 && (above <= 0.0 || abs(below - z) <= abs(above - z));
+	float x = useRight ? 1.0 : -1.0, y = useBelow ? 1.0 : -1.0;
+	float zx = useRight ? right : left, zy = useBelow ? below : above;
+	if (min(zx, zy) <= 0.0) return 1.0;
+
+	float3 tangentX = ownDepthOffset(hit, center, dx, dy, dz, float2(x, 0.0), zx - z) * x;
+	float3 tangentY = ownDepthOffset(hit, center, dx, dy, dz, float2(0.0, y), zy - z) * y;
+	// Avoid filtering across an edge even if the least-discontinuous neighbour belongs to another object.
+	float edge = 1.0 - smoothstep(0.12, 0.48, max(dot(tangentX, tangentX), dot(tangentY, tangentY)));
+	float3 normal = cross(tangentX, tangentY);
+	float area = dot(normal, normal);
+	if (edge <= 0.0 || area < 1e-16) return 1.0;
+	normal *= (dot(normal, center) > 0.0 ? -1.0 : 1.0) * rsqrt(area);
+
+	float radius = clamp(1.43 * hit.w / max(length(dx.xyz), 1e-6), 2.0, 72.0);
+	float jitter = fract(52.9829189 * fract(dot(float2(pixel), float2(0.06711056, 0.00583715))));
+	float angle = jitter * (2.0 * M_PI_F);
+	float cosine;
+	float sine = sincos(angle, cosine);
+	float2 direction = float2(cosine, sine);
+	int taps = int(frame.atmosphere.w);
+	float2 turn = taps == 8 ? float2(0.70710678) : float2(0.5, 0.8660254);
+	float occlusion = 0.0;
+	for (int i = 0; i < taps; ++i) {
+		float reach = (i & 1) == 0 ? 0.52 : 1.0;
+		int2 offset = int2(round(direction * (radius * reach)));
+		direction = float2(direction.x * turn.x - direction.y * turn.y, direction.x * turn.y + direction.y * turn.x);
+		int2 coord = pos + offset;
+		if (any(coord < 0) || any(coord >= size)) continue;
+		float tap = depth.read(uint2(coord));
+		if (tap <= z) continue;
+		float3 delta = ownDepthOffset(hit, center, dx, dy, dz, float2(offset), tap - z);
+		float length2 = dot(delta, delta);
+		float range = 1.0 - smoothstep(0.32, 2.1, length2);
+		float horizon = dot(normal, delta) * rsqrt(max(length2, 1e-7));
+		occlusion += range * smoothstep(0.105, 0.57, horizon);
+	}
+	float fade = (1.0 - smoothstep(28.0 * 28.0, 48.0 * 48.0, distance2)) * edge;
+	return 1.0 - min(0.39, occlusion * (1.22 / float(taps))) * fade;
+}
+
+// Integral of a smooth ramp. Subtract two ramps to integrate the soft valley layer along the view ray.
+static float ownMistRampIntegral(float y, float lower, float upper) {
+	float t = saturate((y - lower) / (upper - lower));
+	return (upper - lower) * t * t * t * (1.0 - 0.5 * t) + max(y - upper, 0.0);
+}
+
+static float ownMistLayerIntegral(float y) {
+	return ownMistRampIntegral(y, 50.0, 63.0) - ownMistRampIntegral(y, 83.0, 106.0);
+}
+
+static float ownValleyMist(float3 relative, float altitude, float density) {
+	float height = altitude + relative.y;
+	float mid = (altitude + height) * 0.5;
+	float layer = abs(relative.y) < 0.5
+		? smoothstep(50.0, 63.0, mid) * (1.0 - smoothstep(83.0, 106.0, mid))
+		: (ownMistLayerIntegral(height) - ownMistLayerIntegral(altitude)) / relative.y;
+	// Let exposed ridges and treetops remain clear even across a low valley.
+	float distance = length(relative.xz);
+	float amount = density * saturate(layer) * distance * smoothstep(7.0, 34.0, distance);
+	return (1.0 - exp(-amount)) * (1.0 - smoothstep(88.0, 108.0, height));
+}
+
 fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float4 &frame [[buffer(0)]],
 	constant OwnCloudFrame &deck [[buffer(1), function_constant(OWN_POST_DEPTH)]],
 	constant float4 &sunShaft [[buffer(2), function_constant(OWN_SHAFTS)]],
@@ -3452,7 +3665,8 @@ fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float
 		uv += wave * (0.0012 * taper);
 	}
 	float4 color = world.sample(ownPostLinear, uv);
-	if (ownSceneHasEmitter(color)) color.a = 1.0;
+	bool emissive = ownSceneHasEmitter(color);
+	if (emissive) color.a = 1.0;
 	float cloudCoverage = 0.0;
 	float fogCoverage = 0.0;
 	float z = 0.0;
@@ -3460,6 +3674,10 @@ fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float
 	if (OWN_POST_DEPTH) {
 		z = opaqueDepth.read(uint2(in.position.xy));
 		hit = deck.inverseViewProjection * float4(uv * 2.0 - 1.0, z, 1.0);
+		if (deck.atmosphere.w > 0.0 && !emissive && ownPeak(color.rgb) < 0.97) {
+			float ao = ownContactAO(opaqueDepth, uint2(in.position.xy), z, hit, deck);
+			color.rgb *= mix(ao, 1.0, smoothstep(0.72, 0.97, ownPeak(color.rgb)));
+		}
 	}
 	if (OWN_ATMOSPHERE && deck.atmosphere.z > 0.5 && z > 0.0 && hit.w > 0.0) {
 		float3 relative = hit.xyz / hit.w;
@@ -3484,6 +3702,17 @@ fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float
 			fogColor = ownHorizonColor(relative.xz, sun, frame.x, rain, storm);
 		}
 		color.rgb = mix(color.rgb, fogColor, fogCoverage);
+		if (frame.w == 0.0) {
+			float dawn = deck.valleyMist.x * 0.029;
+			float rainMist = deck.valleyMist.y * 0.023;
+			if (dawn + rainMist > 0.0) {
+				float coverage = ownValleyMist(relative, deck.cameraAndTime.y, dawn + rainMist);
+				float3 warm = mix(fogColor, float3(0.99, 0.76, 0.55), 0.54);
+				float3 cool = mix(fogColor, float3(0.47, 0.57, 0.68), 0.34 * (0.20 + 0.80 * frame.x));
+				color.rgb = mix(color.rgb, mix(warm, cool, rainMist / (dawn + rainMist)), coverage * 0.68);
+				fogCoverage += (1.0 - fogCoverage) * coverage * 0.68;
+			}
+		}
 	}
 	if (OWN_ATMOSPHERE && deck.atmosphere.z > 0.5 && z == 0.0 && frame.w > 0.5) {
 		if (frame.w > 1.5) {

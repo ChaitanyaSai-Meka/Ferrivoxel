@@ -27,6 +27,8 @@ import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -162,7 +164,11 @@ public final class OwnMesher {
 			ChunkSectionLayer layer = quad.materialInfo().layer();
 			if (layer == ChunkSectionLayer.SOLID) quads.put(0, x, y, z, quad, instance);
 			else if (layer == ChunkSectionLayer.CUTOUT) quads.put(1, x, y, z, quad, instance);
-			else if (startedLayers != null) translucent(startedLayers, builders, translucent).putBlockBakedQuad(x, y, z, quad, instance);
+			else if (startedLayers != null) {
+				VertexConsumer sink = translucent(startedLayers, builders, translucent);
+				quads.noteTranslucentMaterial(sink);
+				sink.putBlockBakedQuad(x, y, z, quad, instance);
+			}
 		};
 		BlockQuadOutput opaqueQuadOutput = (x, y, z, quad, instance) -> quads.put(0, x, y, z, quad, instance);
 		FluidRenderer.Output fluidOutput = layer -> layer == ChunkSectionLayer.SOLID ? quads.fluid[0]
@@ -233,6 +239,11 @@ public final class OwnMesher {
 	}
 
 	private static int lightingMaterial(BlockState state, boolean wetness) {
+		if (state.is(Blocks.ICE) || state.is(Blocks.FROSTED_ICE) || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BLUE_ICE))
+			return OwnTerrain.GLOSS_ICE;
+		if (state.is(Blocks.GLASS) || state.is(Blocks.GLASS_PANE)) return OwnTerrain.GLOSS_CLEAR_GLASS;
+		if (state.is(Blocks.TINTED_GLASS) || state.getBlock() instanceof StainedGlassBlock
+			|| state.getBlock() instanceof StainedGlassPaneBlock) return OwnTerrain.GLOSS_STAINED_GLASS;
 		if (state.getLightEmission() == 0) {
 			if (wetness && (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)
 				|| (state.is(BlockTags.DIRT) && !state.is(Blocks.DIRT_PATH)))) return OwnTerrain.POROUS_SURFACE;

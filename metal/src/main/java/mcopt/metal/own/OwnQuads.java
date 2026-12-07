@@ -1,5 +1,7 @@
 package mcopt.metal.own;
 
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import mcopt.metal.mixin.own.OwnTranslucentBuilderAccess;
 import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -740,9 +742,43 @@ public final class OwnQuads {
 	int lightingMaterial;
 	int windKind;
 
+	// Only glossy model quads are listed. The vanilla builder and its sort data stay byte-for-byte intact.
+	private IntArrayList translucentMaterials;
+
+	void noteTranslucentMaterial(VertexConsumer consumer) {
+		if (this.lightingMaterial < OwnTerrain.GLOSS_ICE || this.lightingMaterial > OwnTerrain.GLOSS_CLEAR_GLASS) return;
+		if (this.translucentMaterials == null) this.translucentMaterials = new IntArrayList();
+		this.translucentMaterials.add(((OwnTranslucentBuilderAccess) consumer).mcopt$vertexCount());
+		this.translucentMaterials.add(this.lightingMaterial);
+	}
+
+	void tagTranslucentCopy(long src, long dst, int quads, boolean compact) {
+		if (this.translucentMaterials == null) return;
+		for (int i = 0; i < this.translucentMaterials.size(); i += 2) {
+			int first = this.translucentMaterials.getInt(i);
+			int tag = this.translucentMaterials.getInt(i + 1);
+			if (first > quads * 4 - 4) continue;
+			for (int v = first; v < first + 4; v++) {
+				int light = MemoryUtil.memGetInt(src + 28L * v + 24);
+				int tagged = materialLight(light, tag);
+				if (compact) {
+					MemoryUtil.memPutByte(dst + 16L * v + 6, (byte) tagged);
+					MemoryUtil.memPutByte(dst + 16L * v + 7, (byte) (tagged >>> 16));
+				} else {
+					MemoryUtil.memPutInt(dst + 28L * v + 24, tagged);
+				}
+			}
+		}
+		this.translucentMaterials = null;
+	}
+
 	int tagMaterialLight(int light) {
 		// Save the original block-light level in the low skylight nibble. The shader restores both lightmap levels.
-		return (light & ~0x000F00FF) | ((light & 0xF0) << 12) | this.lightingMaterial;
+		return materialLight(light, this.lightingMaterial);
+	}
+
+	private static int materialLight(int light, int tag) {
+		return (light & ~0x000F00FF) | ((light & 0xF0) << 12) | tag;
 	}
 
 	int windTag(float[] p, float blockY) {

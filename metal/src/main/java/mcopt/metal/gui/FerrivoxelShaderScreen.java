@@ -65,7 +65,7 @@ public final class FerrivoxelShaderScreen extends OptionsSubScreen {
 		this.list.addSmall(toggle("ssr", "Water SSR"), toggle("waving", "Waving Foliage"));
 		this.list.addSmall(toggle("post", "Post-Processing"), toggle("clouds", "Clouds"));
 		this.list.addSmall(toggle("bloom", "Bloom"), toggle("godrays", "God Rays"));
-		this.list.addBig(toggle("wetness", "Rain Wetness"));
+		this.list.addSmall(toggle("wetness", "Rain Wetness"), toggle("ssao", "Ambient Occlusion (SSAO)"));
 		this.refreshControls();
 	}
 
@@ -128,7 +128,7 @@ public final class FerrivoxelShaderScreen extends OptionsSubScreen {
 		this.buttons.forEach((key, widget) -> widget.active = ShaderSettings.override(key) == null && switch (key) {
 			case SHADER -> true;
 			case "shadowRes", "shadowRange", "entityShadows" -> this.on(SHADER) && this.on("shadows");
-			case "clouds", "bloom", "godrays" -> this.on(SHADER) && this.on("post");
+			case "clouds", "bloom", "godrays", "ssao" -> this.on(SHADER) && this.on("post");
 			case "waving" -> this.on(SHADER) && Boolean.getBoolean("mcopt.own.mesh.qrec");
 			default -> this.on(SHADER);
 		});
