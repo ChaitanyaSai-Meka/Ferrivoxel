@@ -2004,10 +2004,10 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	o.pos.y = -o.pos.y;  // the backend's row order (SPIRV-Cross flip_vert_y)
 	if (F_POSONLY) return o;
 #ifdef OWN_NATIVE_SHADER
-	// -2 ice, -3 colored glass, -4 clear glass. Positive translucent values remain the water heuristic.
+	// -2 to -4: glazed surfaces; -5/-6: foliage; 5 to 9: the localized emitter palettes.
 	float material = 0.0;
-	if (v.uv2.x >= 241 && v.uv2.x <= 243) {
-		material = float(239 - v.uv2.x);
+	if (v.uv2.x >= 241 && v.uv2.x <= 250) {
+		material = v.uv2.x <= 245 ? float(239 - v.uv2.x) : float(v.uv2.x - 241);
 		v.uv2.x = short((v.uv2.y & 15) << 4);
 		v.uv2.y &= 240;
 	} else if (TRANSLUCENT) {
@@ -2391,7 +2391,7 @@ constant float CUTOUT_LIMIT [[function_constant(5)]];  // vanilla's ALPHA_CUTOUT
 struct OwnLighting {
 	float4 sunCloudAndDay; // sun X/Y, world-space cloud height, day factor
 	float4 weatherTimeSkyAir; // rain, wave time, thunder or -1/-2/-3 for other/Nether/End, medium
-	float4 cameraWorld;
+	float4 cameraWorld; // xyz: world position; w: post (bit 0), ore glow (bit 1)
 	float4 localLight; // handheld level, local rain wetness, handheld radius, cool tint blend
 	float4 handOrigin; // camera-relative source position, flame modulation
 };
@@ -2580,6 +2580,37 @@ static float3 ownEmissiveBlock(float3 base, float3 texel, float material, float 
 	// Preserve texture detail in the glowing glass and leave the iron frame at its diffuse value.
 	float3 materialDetail = mix(float3(0.82), texel / max(0.52, peak), 0.34);
 	return mix(base, max(base, glow * materialDetail), mask);
+}
+
+// Test the unlit atlas texel so warm light and biome tint cannot turn neutral host rock into an emitter.
+static float ownMineralMask(float3 texel, float material) {
+	float peak = ownPeak(texel);
+	float low = min(texel.r, min(texel.g, texel.b));
+	float chroma = peak - low;
+	float saturation = chroma / max(peak, 1e-4);
+	if (material < 5.5) {
+		// The cool grey-blue deepslate palette has low absolute chroma even at high saturation.
+		return smoothstep(0.074, 0.24, chroma) * smoothstep(0.10, 0.28, saturation)
+			* smoothstep(0.20, 0.54, peak);
+	}
+	if (material < 6.5) {
+		// Pale quartz and yellow gold both have more green than even the lightest netherrack.
+		return smoothstep(0.30, 0.64, texel.g) * smoothstep(0.013, 0.085, chroma);
+	}
+	if (material < 7.5) {
+		// Only the pale exposed bands on ancient debris, leaving the surrounding brown crust intact.
+		return smoothstep(0.36, 0.52, low) * smoothstep(0.06, 0.11, chroma);
+	}
+	if (material < 8.5) {
+		return smoothstep(0.08, 0.23, texel.b - texel.g) * smoothstep(0.35, 0.65, texel.b)
+			* smoothstep(0.10, 0.26, saturation);
+	}
+	// Cyan sculk tendrils and muted green lichen tips. Dark vein backing and bone stay matte.
+	float teal = smoothstep(0.082, 0.24, min(texel.g, texel.b) - texel.r)
+		* smoothstep(0.23, 0.56, texel.g);
+	float lichen = smoothstep(0.036, 0.10, texel.g - texel.r) * smoothstep(0.38, 0.53, texel.g)
+		* smoothstep(0.016, 0.058, texel.b - texel.r);
+	return max(teal, lichen);
 }
 
 static float3 ownWaterBand(float2 world, float2 axis, float crossScale) {
@@ -2818,10 +2849,29 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	float3 sun = float3(lighting.sunCloudAndDay.xy, 0.0);
 	float3 lightDir = sun.y >= 0.0 ? sun : -sun;
 	float twilight = (1.0 - smoothstep(0.0, 0.48, abs(sun.y))) * (1.0 - rain);
+	float material = in.blockLightAndWaterTint.y;
+	bool foliage = material < -4.5;
+	bool ore = material >= 4.5;
+	uint renderFlags = uint(lighting.cameraWorld.w);
+	float backSun = foliage && air > 0.5 && sun.y > 0.0 && sky > 0.0 ? saturate(dot(-view, sun)) : 0.0;
 	float direct = smoothstep(0.0, 0.85, dot(normal, lightDir)) * clearLight;
-	#ifdef OWN_NATIVE_SHADOWS
-	if (direct > 0.0 && sky > 0.0 && shadow.params.x > 0.0)
-		direct *= ownShadowVisibility(relative, normal, shadow, shadowMap, shadowSampler);
+	float foliageVisibility = 1.0;
+#ifdef OWN_NATIVE_SHADOWS
+	if (sky > 0.0 && shadow.params.x > 0.0) {
+		if (direct > 0.0) {
+			foliageVisibility = ownShadowVisibility(relative, normal, shadow, shadowMap, shadowSampler);
+			direct *= foliageVisibility;
+		} else if (backSun > 0.0) {
+			// Start at the sunward boundary of the receiving voxel. Its own leaves transmit light;
+			// the next voxel still occludes it if there is more canopy or solid terrain in the way.
+			float2 point = (relative + fmod(lighting.cameraWorld.xyz, 512.0) - 0.004 * normal).xy;
+			float2 cell = fract(point);
+			float2 toBoundary = select(cell, 1.0 - cell, sun.xy > 0.0);
+			float2 crossing = select(float2(2.0), toBoundary / max(abs(sun.xy), 1e-4), abs(sun.xy) > 1e-4);
+			float distanceToLight = min(crossing.x, crossing.y) + 0.035;
+			foliageVisibility = ownShadowVisibility(relative + distanceToLight * sun, -normal, shadow, shadowMap, shadowSampler);
+		}
+	}
 #endif
 	float wrap = saturate(dot(normal, lightDir) * 0.60 + 0.40);
 	float hemisphere = saturate(normal.y * 0.5 + 0.5);
@@ -2844,11 +2894,16 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	}
 	color.rgb = ownLightGain(color.rgb, skyGain - 1.0, sky * visible);
 
-	if (CUTOUT && CUTOUT_LIMIT > 0.2) {
-		float scatter = saturate(dot(-view, lightDir));
-		float vegetation = smoothstep(-0.03, 0.09, color.g - max(color.r, color.b));
-		float backlight = scatter * scatter * scatter * sky * day * clearLight * vegetation * visible;
-		color.rgb = ownLightGain(color.rgb, float3(0.43, 0.30, 0.06), backlight);
+	if (backSun > 0.0) {
+		float back2 = backSun * backSun;
+		float phase = back2 * backSun * sqrt(backSun) + 0.13 * backSun * (1.0 - abs(dot(normal, sun)));
+		float sunUp = smoothstep(0.0, 0.16, sun.y);
+		float golden = 1.0 - smoothstep(0.21, 0.80, sun.y);
+		float visibility = smoothstep(0.09, 0.85, foliageVisibility);
+		float weight = phase * sunUp * sky * sky * clearLight * visibility * visible * mix(0.31, 0.83, golden);
+		float3 foliageColor = albedo.rgb * float3(in.materialTint);
+		float3 sunlight = mix(float3(1.06, 1.025, 0.94), float3(1.35, 1.11, 0.86), golden);
+		color.rgb += foliageColor * sunlight * weight * (1.0 - 0.74 * saturate(ownPeak(color.rgb)));
 	}
 
 	float environment = lighting.weatherTimeSkyAir.z;
@@ -2941,9 +2996,9 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	if (!OWN_WATER && air > 0.5 && lighting.localLight.y > 0.0) {
 		// Only level-15 skylight is directly exposed. The interpolation feathers the boundary.
 		float wet = lighting.localLight.y * smoothstep(0.95, 1.0, in.relativePosAndSky.w) * visible;
-		if (wet > 0.0 && in.blockLightAndWaterTint.y >= -1.0 && in.blockLightAndWaterTint.y < 0.5) {
+		if (wet > 0.0 && ((material >= -1.0 && material < 0.5) || foliage || ore)) {
 			float luma = ownLuma(color.rgb);
-			bool porous = in.blockLightAndWaterTint.y < -0.5;
+			bool porous = material == -1.0 || material < -5.5;
 			color.rgb = max(float3(0.0), mix(float3(luma), color.rgb, 1.0 + wet * (porous ? 0.23 : 0.09)))
 				* (1.0 - wet * (porous ? 0.18 : 0.14));
 			if (normal.y > 0.5) {
@@ -3002,8 +3057,7 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	if (scenicAir) {
 		fogMix = fullscreenFog ? 0.0 : ownAirFog(relative, lighting.cameraWorld.y, fog.FogRenderDistanceEnd, sun, rain, storm);
 	}
-	float material = in.blockLightAndWaterTint.y;
-	if (material < -1.5) {
+	if (material < -1.5 && material > -4.5) {
 		bool ice = material > -2.5;
 		bool clearGlass = material < -3.5;
 		float3 glossyNormal = normal;
@@ -3074,8 +3128,8 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		}
 	}
 
-	bool emissiveBlock = !OWN_WATER && material >= 1.5;
-	if (!OWN_WATER && material > 0.5 && !emissiveBlock) {
+	bool emissiveBlock = !OWN_WATER && material >= 1.5 && !ore;
+	if (!OWN_WATER && material > 0.5 && material < 1.5) {
 		float heat = smoothstep(0.39, 0.71, ownLuma(albedo.rgb));
 		// Keep the atlas hue and detail. A broad soft knee lets more hot texels feed the existing bloom pyramid.
 		float3 molten = albedo.rgb * mix(0.94, 1.80, heat);
@@ -3087,7 +3141,7 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 		float3 fogColor = scenicAir ? ownHorizonColor(relative.xz, sun, day, rain, storm) : fog.FogColor.rgb;
 		molten = mix(molten, fogColor, fogMix);
 #ifdef OWN_NATIVE_POST
-		if (lighting.cameraWorld.w > 0.5) return ownEncodeEmitter(molten, 1.0);
+		if ((renderFlags & 1u) != 0u) return ownEncodeEmitter(molten, 1.0);
 #endif
 		return float4(ownFilmic(ownEmitterShoulder(molten)), 1.0);
 	}
@@ -3246,13 +3300,25 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(22)]],
 	}
 	float3 fogColor = scenicAir && !fullscreenFog ? ownHorizonColor(relative.xz, sun, day, rain, storm) : fog.FogColor.rgb;
 	if (emissiveBlock) color.rgb = ownEmissiveBlock(color.rgb, albedo.rgb, material, visible);
+	bool mineralEmitter = false;
+	if (!OWN_WATER && ore && (renderFlags & 2u) != 0u) {
+		float3 texel = albedo.rgb;
+		float peak = ownPeak(texel);
+		float mask = 0.80 * ownMineralMask(texel, material) * visible * (1.0 - 0.60 * day * sky);
+		if (mask > 0.0) {
+			float3 hue = mix(float3(0.10), texel / max(peak, 1e-4), 0.90);
+			float3 radiance = hue * (0.36 + 0.86 * peak);
+			color.rgb = mix(color.rgb, max(color.rgb, radiance), mask);
+			mineralEmitter = mask >= 0.20;
+		}
+	}
 	float3 composed = mix(color.rgb, fogColor, fogMix);
 #ifdef OWN_NATIVE_POST
-	if (lighting.cameraWorld.w > 0.5) {
-		return emissiveBlock ? ownEncodeEmitter(composed, color.a) : float4(composed, color.a);
+	if ((renderFlags & 1u) != 0u) {
+		return (emissiveBlock || mineralEmitter) ? ownEncodeEmitter(composed, color.a) : float4(composed, color.a);
 	}
 #endif
-	if (emissiveBlock) composed = ownEmitterShoulder(composed);
+	if (emissiveBlock || mineralEmitter) composed = ownEmitterShoulder(composed);
 	float toe = mix(1.0, 0.28 + 0.72 * smoothstep(0.025, 0.25, ownLuma(composed)), sky * (1.0 - day));
 	return float4(mix(composed, ownFilmic(composed), toe * visible * (1.0 - fogMix) * (0.22 + 0.64 * max(sky, torch))), color.a);
 #else
@@ -3593,15 +3659,17 @@ static float ownContactAO(depth2d<float, access::read> depth, uint2 pixel, float
 	float3 tangentX = ownDepthOffset(hit, center, dx, dy, dz, float2(x, 0.0), zx - z) * x;
 	float3 tangentY = ownDepthOffset(hit, center, dx, dy, dz, float2(0.0, y), zy - z) * y;
 	// Avoid filtering across an edge even if the least-discontinuous neighbour belongs to another object.
-	float edge = 1.0 - smoothstep(0.12, 0.48, max(dot(tangentX, tangentX), dot(tangentY, tangentY)));
+	float edge = 1.0 - smoothstep(0.035, 0.16, max(dot(tangentX, tangentX), dot(tangentY, tangentY)));
 	float3 normal = cross(tangentX, tangentY);
 	float area = dot(normal, normal);
 	if (edge <= 0.0 || area < 1e-16) return 1.0;
 	normal *= (dot(normal, center) > 0.0 ? -1.0 : 1.0) * rsqrt(area);
 
-	float radius = clamp(1.43 * hit.w / max(length(dx.xyz), 1e-6), 2.0, 72.0);
+	float3 viewAxis = center * rsqrt(max(distance2, 1e-7));
+	float radius = clamp(0.89 * hit.w / max(length(dx.xyz), 1e-6), 2.0, 46.0);
 	float jitter = fract(52.9829189 * fract(dot(float2(pixel), float2(0.06711056, 0.00583715))));
-	float angle = jitter * (2.0 * M_PI_F);
+	// A small deterministic rotation breaks aligned edges without picking a new hemisphere per pixel.
+	float angle = 0.31 + (jitter - 0.5) * 0.32;
 	float cosine;
 	float sine = sincos(angle, cosine);
 	float2 direction = float2(cosine, sine);
@@ -3609,7 +3677,7 @@ static float ownContactAO(depth2d<float, access::read> depth, uint2 pixel, float
 	float2 turn = taps == 8 ? float2(0.70710678) : float2(0.5, 0.8660254);
 	float occlusion = 0.0;
 	for (int i = 0; i < taps; ++i) {
-		float reach = (i & 1) == 0 ? 0.52 : 1.0;
+		float reach = (i & 1) == 0 ? 0.64 : 1.0;
 		int2 offset = int2(round(direction * (radius * reach)));
 		direction = float2(direction.x * turn.x - direction.y * turn.y, direction.x * turn.y + direction.y * turn.x);
 		int2 coord = pos + offset;
@@ -3618,12 +3686,15 @@ static float ownContactAO(depth2d<float, access::read> depth, uint2 pixel, float
 		if (tap <= z) continue;
 		float3 delta = ownDepthOffset(hit, center, dx, dy, dz, float2(offset), tap - z);
 		float length2 = dot(delta, delta);
-		float range = 1.0 - smoothstep(0.32, 2.1, length2);
-		float horizon = dot(normal, delta) * rsqrt(max(length2, 1e-7));
-		occlusion += range * smoothstep(0.105, 0.57, horizon);
+		if (length2 >= 0.72) continue;
+		// A separate view-depth limit keeps a thin foreground edge from shading the floor behind it.
+		float depthStep = -dot(delta, viewAxis);
+		float range = (1.0 - smoothstep(0.12, 0.72, length2)) * (1.0 - smoothstep(0.24, 0.57, depthStep));
+		float horizon = (dot(normal, delta) - 0.025) * rsqrt(max(length2, 1e-7));
+		occlusion += range * smoothstep(0.16, 0.65, horizon);
 	}
 	float fade = (1.0 - smoothstep(28.0 * 28.0, 48.0 * 48.0, distance2)) * edge;
-	return 1.0 - min(0.39, occlusion * (1.22 / float(taps))) * fade;
+	return 1.0 - min(0.18, occlusion * (0.85 / float(taps))) * fade;
 }
 
 // Integral of a smooth ramp. Subtract two ramps to integrate the soft valley layer along the view ray.
@@ -3676,7 +3747,10 @@ fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float
 		hit = deck.inverseViewProjection * float4(uv * 2.0 - 1.0, z, 1.0);
 		if (deck.atmosphere.w > 0.0 && !emissive && ownPeak(color.rgb) < 0.97) {
 			float ao = ownContactAO(opaqueDepth, uint2(in.position.xy), z, hit, deck);
-			color.rgb *= mix(ao, 1.0, smoothstep(0.72, 0.97, ownPeak(color.rgb)));
+			// The input already includes Minecraft's vertex AO and block lighting.
+			float darkWeight = mix(0.20, 1.0, smoothstep(0.035, 0.30, ownLuma(color.rgb)));
+			float brightWeight = 1.0 - smoothstep(0.72, 0.97, ownPeak(color.rgb));
+			color.rgb *= 1.0 - (1.0 - ao) * darkWeight * brightWeight;
 		}
 	}
 	if (OWN_ATMOSPHERE && deck.atmosphere.z > 0.5 && z > 0.0 && hit.w > 0.0) {

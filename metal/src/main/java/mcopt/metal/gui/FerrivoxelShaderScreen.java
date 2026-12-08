@@ -66,6 +66,7 @@ public final class FerrivoxelShaderScreen extends OptionsSubScreen {
 		this.list.addSmall(toggle("post", "Post-Processing"), toggle("clouds", "Clouds"));
 		this.list.addSmall(toggle("bloom", "Bloom"), toggle("godrays", "God Rays"));
 		this.list.addSmall(toggle("wetness", "Rain Wetness"), toggle("ssao", "Ambient Occlusion (SSAO)"));
+		this.list.addBig(toggle("glowingOres", "Glowing Ores & Sculk"));
 		this.refreshControls();
 	}
 

@@ -32,6 +32,7 @@ import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoublePlantBlock;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
@@ -199,8 +200,11 @@ public final class OwnMesher {
 						if (shader.enabled()) quads.lavaFluid = fluidState.is(FluidTags.LAVA);
 						fluidRenderer.tesselate(level, pos, fluidOutput, blockState, fluidState);
 					}
-					if (shader.foliageTags()) quads.windKind = windKind(blockState);
-					if (shader.enabled()) quads.lightingMaterial = lightingMaterial(blockState, shader.wetness());
+					if (shader.enabled()) {
+						int foliage = windKind(blockState);
+						if (shader.foliageTags()) quads.windKind = foliage;
+						quads.lightingMaterial = lightingMaterial(blockState, shader.wetness(), foliage);
+					}
 					if (blockState.getRenderShape() == RenderShape.MODEL && api != null) {
 						// vanilla's region, not OwnRegion: Fabric API extends RenderSectionRegion (block entity render data, biomes) for FRAPI models
 						api.block(SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), region, pos,
@@ -238,15 +242,22 @@ public final class OwnMesher {
 		return c;
 	}
 
-	private static int lightingMaterial(BlockState state, boolean wetness) {
+	private static int lightingMaterial(BlockState state, boolean wetness, int foliage) {
 		if (state.is(Blocks.ICE) || state.is(Blocks.FROSTED_ICE) || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BLUE_ICE))
 			return OwnTerrain.GLOSS_ICE;
 		if (state.is(Blocks.GLASS) || state.is(Blocks.GLASS_PANE)) return OwnTerrain.GLOSS_CLEAR_GLASS;
 		if (state.is(Blocks.TINTED_GLASS) || state.getBlock() instanceof StainedGlassBlock
 			|| state.getBlock() instanceof StainedGlassPaneBlock) return OwnTerrain.GLOSS_STAINED_GLASS;
+		Integer glow = GlowMaterials.TAGS.get(state.getBlock());
+		if (glow != null) return glow;
+		if (foliage != 0 || state.is(BlockTags.FLOWERS) || state.is(BlockTags.SAPLINGS) || state.is(BlockTags.CAVE_VINES)
+			|| state.is(Blocks.MOSS_CARPET) || state.is(Blocks.PALE_MOSS_CARPET) || state.is(Blocks.HANGING_ROOTS)
+			|| state.is(Blocks.WEEPING_VINES) || state.is(Blocks.WEEPING_VINES_PLANT)
+			|| state.is(Blocks.TWISTING_VINES) || state.is(Blocks.TWISTING_VINES_PLANT)) {
+			return wetness && foliage == 2 ? OwnTerrain.POROUS_FOLIAGE : OwnTerrain.FOLIAGE;
+		}
 		if (state.getLightEmission() == 0) {
-			if (wetness && (state.is(BlockTags.LEAVES) || state.is(Blocks.VINE)
-				|| (state.is(BlockTags.DIRT) && !state.is(Blocks.DIRT_PATH)))) return OwnTerrain.POROUS_SURFACE;
+			if (wetness && state.is(BlockTags.DIRT) && !state.is(Blocks.DIRT_PATH)) return OwnTerrain.POROUS_SURFACE;
 			return 0;
 		}
 		if (state.is(Blocks.SOUL_LANTERN) || state.is(Blocks.SOUL_TORCH) || state.is(Blocks.SOUL_WALL_TORCH)
@@ -258,6 +269,28 @@ public final class OwnMesher {
 			return OwnTerrain.WARM_EMITTER;
 		}
 		return 0;
+	}
+
+	// Keep the material in the mesh even when glow is off, so the setting only changes a uniform.
+	private static final class GlowMaterials {
+		static final java.util.IdentityHashMap<Block, Integer> TAGS = new java.util.IdentityHashMap<>();
+
+		static {
+			tag(OwnTerrain.ORE, Blocks.DIAMOND_ORE, Blocks.DEEPSLATE_DIAMOND_ORE, Blocks.EMERALD_ORE, Blocks.DEEPSLATE_EMERALD_ORE,
+				Blocks.REDSTONE_ORE, Blocks.DEEPSLATE_REDSTONE_ORE, Blocks.LAPIS_ORE, Blocks.DEEPSLATE_LAPIS_ORE,
+				Blocks.GOLD_ORE, Blocks.DEEPSLATE_GOLD_ORE, Blocks.COPPER_ORE, Blocks.DEEPSLATE_COPPER_ORE,
+				Blocks.IRON_ORE, Blocks.DEEPSLATE_IRON_ORE);
+			tag(OwnTerrain.NETHER_ORE, Blocks.NETHER_GOLD_ORE, Blocks.NETHER_QUARTZ_ORE);
+			tag(OwnTerrain.ANCIENT_DEBRIS, Blocks.ANCIENT_DEBRIS);
+			tag(OwnTerrain.VIOLET_EMITTER, Blocks.AMETHYST_CLUSTER, Blocks.SMALL_AMETHYST_BUD, Blocks.MEDIUM_AMETHYST_BUD,
+				Blocks.LARGE_AMETHYST_BUD, Blocks.CRYING_OBSIDIAN);
+			tag(OwnTerrain.SCULK_EMITTER, Blocks.GLOW_LICHEN, Blocks.SCULK, Blocks.SCULK_VEIN, Blocks.SCULK_SENSOR,
+				Blocks.CALIBRATED_SCULK_SENSOR, Blocks.SCULK_SHRIEKER, Blocks.SCULK_CATALYST);
+		}
+
+		private static void tag(int material, Block... blocks) {
+			for (Block block : blocks) TAGS.put(block, material);
+		}
 	}
 
 	private static int windKind(BlockState state) {

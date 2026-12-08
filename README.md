@@ -38,9 +38,11 @@ Version `.2` adds ice and tinted or stained glass SSR, a Fresnel sheen on opaque
 | `balanced` (default) | 1024 | 64 blocks | On |
 | `ultra` | 2048 | 96 blocks | On |
 
-Shadows, post-processing, clouds, bloom, foliage waving, and wetness default to on in all three presets. Override individual settings in the config or with `-Dmcopt.own.<option>=<value>`. Shader options are `shader`, `shader.preset`, `shadows`, `shadowRes`, `shadowRange`, `entityShadows`, `ssr`, `post`, `clouds`, `bloom`, `godrays`, `waving`, `wetness`, and `ssao`. **Ambient Occlusion (SSAO)** (`mcopt.own.ssao`) requires post-processing. It defaults to off on Fast and on with six taps on Balanced or eight on Ultra. JVM flags override file settings and individual settings override preset defaults.
+Shadows, post-processing, clouds, bloom, foliage waving, and wetness default to on in all three presets. Individual settings in `config/ferrivoxel.properties` override preset defaults, and `-Dmcopt.own.<option>=<value>` overrides the config. [Full list of settings](START-HERE.md#native-metal-shader)
 
-In a matched scene on M3, version `.2` averaged 119.3 submit FPS with the Balanced preset at 120 Hz VSync and 1600×1000. With the Balanced shader preset, peak shader texture allocation was **17.30 MiB** (18,137,088 bytes) with shaders enabled and **0 B** with shaders disabled. [Option details and capture setup](START-HERE.md#native-metal-shader)
+Version `.3` adds backlit foliage subsurface scattering (SSS) and tighter depth-only ambient occlusion (SSAO) for torch-lit interiors. The live **Glowing Ores & Sculk** toggle in **Ferrivoxel Shaders…** uses `mcopt.own.glowingOres`. It defaults to `false` on Fast and `true` on Balanced and Ultra. Only mineral flecks, selected crystal pixels, and sculk details emit light.
+
+The Balanced shader was verified on M3 at 120 Hz VSync and 1600×1000. Peak shader texture allocation was **17.30 MiB** (18,137,088 bytes) enabled and **0 B** disabled. [Capture setup](START-HERE.md#native-metal-shader)
 
 ## Credits and license
 

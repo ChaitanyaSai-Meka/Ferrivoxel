@@ -239,6 +239,8 @@ public final class OwnTerrain {
 	private static final int CULL_FRAME_BYTES = 144, BUCKETS = 7;
 	// Vanilla block light uses 0..240. Reserve the upper compact byte values for native materials.
 	static final int GLOSS_ICE = 241, GLOSS_STAINED_GLASS = 242, GLOSS_CLEAR_GLASS = 243;
+	static final int FOLIAGE = 244, POROUS_FOLIAGE = 245;
+	static final int ORE = 246, NETHER_ORE = 247, ANCIENT_DEBRIS = 248, VIOLET_EMITTER = 249, SCULK_EMITTER = 250;
 	static final int POROUS_SURFACE = 251, WARM_EMITTER = 252, CYAN_EMITTER = 253, IVORY_EMITTER = 254, LAVA_LIGHT = 255;
 	private static final int SHADOW_OFFSET = 160, SHADOW_FRAME_BYTES = 80, LIGHTING_OFFSET = 80;
 
@@ -264,8 +266,14 @@ public final class OwnTerrain {
 
 	// Section workers only read the material-tag flags. Publish the complete set together.
 	private static volatile Shader shader = Shader.from(mcopt.metal.ShaderSettings.current());
-	// Render-thread state only: changing SSAO updates the composite uniform without reloading pipelines.
+	// Render-thread controls update draw uniforms without reloading pipelines or terrain.
 	private static int ssaoTaps = ssaoTaps(mcopt.metal.ShaderSettings.current());
+	private static boolean glowingOres = Shader.on(mcopt.metal.ShaderSettings.current(), "glowingOres");
+
+	private static void applyShaderUniforms(java.util.Map<String, String> settings) {
+		ssaoTaps = ssaoTaps(settings);
+		glowingOres = Shader.on(settings, "glowingOres");
+	}
 
 	private static int ssaoTaps(java.util.Map<String, String> settings) {
 		if (!Shader.on(settings, "ssao")) return 0;
@@ -618,12 +626,12 @@ public final class OwnTerrain {
 		Shader previous = shader;
 		Shader next = Shader.from(settings);
 		if (next.equals(previous)) {
-			ssaoTaps = ssaoTaps(settings);
+			applyShaderUniforms(settings);
 			return;
 		}
 		OwnTerrain own = instance;
 		if (own == null) {
-			ssaoTaps = ssaoTaps(settings);
+			applyShaderUniforms(settings);
 			shader = next;
 			return;
 		}
@@ -635,7 +643,7 @@ public final class OwnTerrain {
 		MetalBridge.waitIdle(own.encoder);
 		own.releaseShaderResources();
 		OwnNative.replace(own.own, candidate);
-		ssaoTaps = ssaoTaps(settings);
+		applyShaderUniforms(settings);
 		shader = next;
 		own.configureShaderScratch();
 		if (rebuild && level != null) {
@@ -2652,7 +2660,7 @@ public final class OwnTerrain {
 		MemoryUtil.memPutFloat(address + 32, (float) camera.pos.x);
 		MemoryUtil.memPutFloat(address + 36, (float) camera.pos.y);
 		MemoryUtil.memPutFloat(address + 40, (float) camera.pos.z);
-		if (shader.post) MemoryUtil.memPutFloat(address + 44, this.postBytes > 0 ? 1f : 0f);
+		MemoryUtil.memPutFloat(address + 44, (shader.post && this.postBytes > 0 ? 1f : 0f) + (glowingOres ? 2f : 0f));
 		writeHandLight(address + 48, camera);
 		if (overworldSky && rain > 0f) {
 			if (shader.wetness) MemoryUtil.memPutFloat(address + 52, this.localRain(camera, rain));
