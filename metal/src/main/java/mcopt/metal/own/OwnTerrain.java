@@ -38,6 +38,8 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.util.Util;
@@ -743,12 +745,53 @@ public final class OwnTerrain {
 			MemoryUtil.memPutFloat(frame + 112, level.cloudHeight);
 			MemoryUtil.memPutFloat(frame + 116, sky.starBrightness);
 			MemoryUtil.memPutFloat(frame + 120, thunderLevel(level.worldPartialTicks));
-			MemoryUtil.memPutFloat(frame + 124, 0f);
+			MemoryUtil.memPutFloat(frame + 124, this.auroraBiome(camera));
 			spriteBounds(frame + 128, atlas.getSprite(SUN_SPRITE));
 			spriteBounds(frame + 144, atlas.getSprite(MoonSprites.IDS[sky.moonPhase.index()]));
 			return OwnNative.drawSky(this.own, this.enc, frame,
 				MetalBridge.viewHandle(atlas.getTextureView()), MetalBridge.samplerHandle(atlas.getSampler()));
 		}
+	}
+
+	private @Nullable ClientLevel auroraLevel;
+	private long auroraSampleNanos;
+	private float auroraCold;
+
+	private float auroraBiome(CameraRenderState camera) {
+		var world = Minecraft.getInstance().level;
+		if (world == null || shaderDimension() != 0) return 0f;
+		var pos = this.cameraBlock(camera);
+		var biome = world.getBiome(pos).value();
+		float cold = biome.getPrecipitationAt(pos, world.getSeaLevel()) == Biome.Precipitation.SNOW ? 1f
+			: 1f - smoothstep(0.10f, 0.20f, biome.getBaseTemperature());
+		long now = System.nanoTime();
+		if (this.auroraLevel != world) {
+			this.auroraLevel = world;
+			this.auroraCold = cold;
+		} else {
+			float step = (now - this.auroraSampleNanos) * (1f / 2_500_000_000f);
+			this.auroraCold += Math.clamp(cold - this.auroraCold, -step, step);
+		}
+		this.auroraSampleNanos = now;
+		return smoothUnit(this.auroraCold);
+	}
+
+	/** Height of the exposed fluid surface above the camera, in blocks. Zero means no usable surface. */
+	private float exposedWaterDepth(CameraRenderState camera) {
+		var world = Minecraft.getInstance().level;
+		if (world == null) return 0f;
+		var pos = this.cameraBlock(camera);
+		if (world.getBrightness(LightLayer.SKY, pos) == 0) return 0f;
+		float surface = 0f;
+		for (int i = 0; i < 11; i++) {
+			var fluid = world.getFluidState(pos);
+			if (!fluid.is(FluidTags.WATER)) {
+				return world.canSeeSky(pos) ? surface : 0f;
+			}
+			surface = (float) (pos.getY() - camera.pos.y) + fluid.getOwnHeight();
+			pos.move(0, 1, 0);
+		}
+		return 0f;
 	}
 
 	private static float thunderLevel(float partialTick) {
@@ -839,12 +882,18 @@ public final class OwnTerrain {
 		if (beforeHand) {
 			boolean fog = this.hasDepthFog(level);
 			boolean clouds = shader.clouds && this.hasPostSky(level) && Float.isFinite(level.cloudHeight) && camera.pos.y > level.cloudHeight;
-			if (!fog && !clouds) return;
-			var depth = renderer.mainRenderTarget().getDepthTexture();
-			if (depth == null) return;
 			float sunX = dimension == 0 ? (float) -Math.sin(sky.sunAngle) : 0f;
 			float sunY = dimension == 0 ? (float) Math.cos(sky.sunAngle) : 0f;
 			float thunder = dimension == 0 ? thunderLevel(level.worldPartialTicks) : 0f;
+			float waterDepth = shader.godrays && underwater && overworld && dimension == 0 && this.skyProjection != null
+				&& sunY > 0.065f && sky.rainBrightness > 0.30f && thunder < 0.80f
+				? this.exposedWaterDepth(camera) : 0f;
+			float waterShafts = waterDepth > 0f ? smoothstep(0.065f, 0.40f, sunY)
+				* smoothstep(0.30f, 0.82f, sky.rainBrightness) * (1f - smoothstep(0.18f, 0.80f, thunder))
+				* (1f - smoothstep(4f, 10f, waterDepth)) : 0f;
+			if (!fog && !clouds && waterShafts <= 0f) return;
+			var depth = renderer.mainRenderTarget().getDepthTexture();
+			if (depth == null) return;
 			float shaftStrength = shader.godrays && fog && dimension == 0
 				? this.projectSun(camera, sunX, sunY, sky.rainBrightness, thunder) : 0f;
 			try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -889,8 +938,13 @@ public final class OwnTerrain {
 				}
 				MemoryUtil.memPutFloat(frame + 112, dawnMist);
 				MemoryUtil.memPutFloat(frame + 116, rainMist);
-				MemoryUtil.memPutLong(frame + 120, 0L);
+				MemoryUtil.memPutFloat(frame + 120, waterDepth);
+				MemoryUtil.memPutFloat(frame + 124, waterShafts);
 				int flags = (clouds ? 2 : 0) | (fog ? 4 : 0) | (dimension << 3);
+				if (waterShafts > 0f) {
+					// Preserve the pre-hand depth by moving the existing water composite, once.
+					flags |= 256 | 1;
+				}
 				if (shaftStrength > 0f) {
 					flags |= 32;
 					MemoryUtil.memPutFloat(frame + 128, this.sunClip.x);
@@ -1533,6 +1587,7 @@ public final class OwnTerrain {
 		}
 		this.skyProjection = null;
 		this.wetnessLevel = null;
+		this.auroraLevel = null;
 		this.wetnessFrame = Long.MIN_VALUE;
 		this.handLightFrame = Long.MIN_VALUE;
 		this.handLevel = 0f;

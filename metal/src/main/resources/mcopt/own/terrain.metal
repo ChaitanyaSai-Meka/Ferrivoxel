@@ -3445,6 +3445,39 @@ static float3 ownEndSky(float3 ray, float pixel, float time) {
 	return sky + float3(0.61, 0.53, 0.79) * stars * (1.0 - 0.47 * veil);
 }
 
+static float3 ownAurora(float3 ray, float time) {
+	// The two displaced inner curtains cross the zenith with a finite tangent in this plane.
+	float2 p = ray.xz / (max(ray.y, 0.06) + 0.18);
+	constexpr float2 centers[] = { float2(0.0), float2(0.94, 0.40), float2(-0.65, -0.20) };
+	constexpr float radii[] = { 2.77, 1.18, 0.84 };
+	float zenith = smoothstep(0.08, 0.72, length(p));
+	float phase = time * (2.0 * M_PI_F / 4096.0);
+	float3 radiance = float3(0.0);
+	for (int i = 0; i < 3; ++i) {
+		float layer = float(i);
+		float2 local = p - centers[i];
+		float radiusSquared = dot(local, local);
+		float radius = sqrt(radiusSquared);
+		float2 bearing = local * rsqrt(radiusSquared + 0.018);
+		float along = dot(bearing, float2(0.86, 0.51));
+		float crosswise = dot(bearing, float2(-0.51, 0.86));
+		// Keep the crossings as the curtains drift. Fade the waves near each loop's center.
+		float drift = i == 0 ? 1.0 : zenith * smoothstep(0.28, 0.72, radius);
+		float curtain = radii[i] + drift * (0.28 * sin(4.0 * along + layer * 1.7 + phase * 36.0)
+			+ 0.16 * sin(6.1 * crosswise - layer * 0.9 - phase * 24.0));
+		float h = curtain - radius;
+		float body = smoothstep(-0.035, 0.07, h) * (1.0 - smoothstep(0.20, 0.72, h));
+		float folds = 0.5 + 0.5 * sin(37.0 * along + 25.0 * crosswise
+			+ 2.4 * sin(9.0 * crosswise - phase * 27.0) + layer * 2.1 + phase * 18.0);
+		float striation = 0.63 + 0.37 * folds * folds;
+		float brightness = (0.65 + 0.35 * sin(4.2 * crosswise + layer + phase * 11.0)) * striation;
+		float3 rim = mix(float3(0.032, 0.38, 0.26), float3(0.08, 0.25, 0.37), layer * 0.35);
+		float3 tip = mix(float3(0.09, 0.16, 0.31), float3(0.19, 0.065, 0.27), layer * 0.50);
+		radiance += mix(rim, tip, smoothstep(0.06, 0.51, h)) * body * brightness * (1.0 - 0.15 * layer);
+	}
+	return radiance * smoothstep(0.075, 0.17, ray.y);
+}
+
 fragment float4 own_post_sky(OwnSkyVertex in [[stage_in]], constant OwnSkyFrame &frame [[buffer(0)]],
 	texture2d<float> celestials [[texture(0)]], sampler celestialSampler [[sampler(0)]]) {
 	float3 ray = normalize(in.direction);
@@ -3472,6 +3505,14 @@ fragment float4 own_post_sky(OwnSkyVertex in [[stage_in]], constant OwnSkyFrame 
 	sky += (ownCelestial(ray, moon, 0.20, frame.moonSprite, true, celestials, celestialSampler)
 		+ float3(0.55, 0.67, 0.88) * (0.15 * moonHalo * moonHalo))
 		* clear * smoothstep(-0.12, 0.09, moon.y);
+	// Use solar elevation for the dusk transition. Vanilla star visibility can also dim in weather.
+	float auroraNight = 1.0 - smoothstep(-0.42, -0.15, sun.y);
+	float auroraPrecipitation = mix(0.60, 1.0, clear);
+	float auroraThunder = 1.0 - 0.78 * smoothstep(0.06, 0.88, frame.cloudsAndStars.z);
+	float aurora = frame.cloudsAndStars.w * auroraNight * auroraPrecipitation * auroraThunder;
+	if (aurora > 0.0 && ray.y > 0.075) {
+		sky += ownAurora(ray, frame.cameraAndTime.w) * (0.94 * aurora);
+	}
 	// Above the deck the later depth-aware composite resolves clouds once, including over clear sky.
 	if (OWN_CLOUDS && frame.cameraAndTime.y <= frame.cloudsAndStars.x) {
 		sky = ownCumulus(sky, ray, sun, day, clear, frame.cameraAndTime.xyz, frame.cameraAndTime.w, frame.cloudsAndStars.x);
@@ -3563,7 +3604,7 @@ struct OwnCloudFrame {
 	float4 cameraAndTime;
 	float4 sunHeightClear; // sun X/Y, cloud world height, clear-sky factor
 	float4 atmosphere; // thunder, draw distance, atmosphere active, SSAO taps
-	float4 valleyMist; // outdoor dawn and local rain strengths
+	float4 valleyMist; // outdoor dawn, local rain, underwater camera depth and shafts strength
 };
 static_assert(sizeof(OwnCloudFrame) == 128, "OwnCloudFrame layout");
 
@@ -3719,6 +3760,47 @@ static float ownValleyMist(float3 relative, float altitude, float density) {
 	return (1.0 - exp(-amount)) * (1.0 - smoothstep(88.0, 108.0, height));
 }
 
+static float3 ownWaterShafts(float2 pixel, float z, float4 hit, constant OwnCloudFrame &frame) {
+	float inverseLength = rsqrt(max(dot(hit.xyz, hit.xyz), 1e-8));
+	float3 ray = hit.xyz * inverseLength;
+	float inverseScene = z > 0.0 ? hit.w * inverseLength : 0.0;
+	float cameraDepth = frame.valleyMist.z;
+	float travel = min(28.0, 1.0 / max(inverseScene, 1e-5));
+	if (ray.y > 0.0) travel = min(travel, cameraDepth / ray.y);
+	if (travel < 0.18) return float3(0.0);
+
+	float sunX = frame.sunHeightClear.x / 1.333;
+	float sunY = sqrt(1.0 - sunX * sunX);
+	float2 sunSlope = float2(sunX / max(sunY, 0.25), 0.0);
+	// Project worldPos = camera + ray*t along the refracted light to a fixed plane.
+	// Splitting the projection into an origin and a slope keeps it stationary when surface height changes.
+	float2 anchor = frame.cameraAndTime.xz - frame.cameraAndTime.y * sunSlope;
+	float2 direction = ray.xz - ray.y * sunSlope;
+	float phase = frame.cameraAndTime.w * (2.0 * M_PI_F / 4096.0);
+	float jitter = fract(52.9829189 * fract(dot(floor(pixel), float2(0.06711056, 0.00583715))));
+	float stepLength = travel * (1.0 / 6.0);
+	float t = stepLength * (0.18 + 0.64 * jitter);
+	float2 shaftCoord = anchor + direction * t;
+	float2 increment = direction * stepLength;
+	float transmittance = exp2(-0.28 * max(cameraDepth - ray.y * t, 0.0) - 0.039 * t);
+	float stepFade = exp2((0.28 * ray.y - 0.039) * stepLength);
+	// Integer harmonics keep all wave phases continuous across the CPU's 4096-block wrap.
+	constexpr float grid = 2.0 * M_PI_F / 256.0;
+	float sum = 0.0;
+	for (int i = 0; i < 6; ++i) {
+		float ripple = sin(dot(shaftCoord, float2(71.0, 36.0) * grid)
+			+ 0.67 * sin(shaftCoord.y * (49.0 * grid) + phase * 85.0) + phase * 122.0);
+		float focus = 0.5 + 0.5 * sin(dot(shaftCoord, float2(-28.0, 83.0) * grid) + 1.35 * ripple - phase * 93.0);
+		sum += focus * focus * (0.63 + 0.27 * ripple) * transmittance;
+		shaftCoord += increment;
+		transmittance *= stepFade;
+	}
+	float path = (1.0 - exp2(-travel * 0.26)) * frame.valleyMist.w;
+	float sunward = smoothstep(-0.62, 0.93, dot(ray, float3(sunX, sunY, 0.0)));
+	float3 tint = mix(float3(0.13, 0.45, 0.48), float3(0.49, 0.57, 0.36), sunward);
+	return tint * (sum * (0.215 * path));
+}
+
 fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float4 &frame [[buffer(0)]],
 	constant OwnCloudFrame &deck [[buffer(1), function_constant(OWN_POST_DEPTH)]],
 	constant float4 &sunShaft [[buffer(2), function_constant(OWN_SHAFTS)]],
@@ -3743,8 +3825,17 @@ fragment float4 own_post_composite(OwnPostVertex in [[stage_in]], constant float
 	float z = 0.0;
 	float4 hit = float4(0.0);
 	if (OWN_POST_DEPTH) {
-		z = opaqueDepth.read(uint2(in.position.xy));
+		uint2 pixel = uint2(in.position.xy);
+		if (deck.valleyMist.w > 0.0) {
+			// Use the same refracted coordinate for scene color and depth at the silhouette.
+			float2 size = float2(opaqueDepth.get_width(), opaqueDepth.get_height());
+			pixel = uint2(min(uv * size, size - 1.0));
+		}
+		z = opaqueDepth.read(pixel);
 		hit = deck.inverseViewProjection * float4(uv * 2.0 - 1.0, z, 1.0);
+		if (deck.valleyMist.w > 0.0) {
+			color.rgb += (1.0 - 0.55 * saturate(color.rgb)) * ownWaterShafts(in.position.xy, z, hit, deck);
+		}
 		if (deck.atmosphere.w > 0.0 && !emissive && ownPeak(color.rgb) < 0.97) {
 			float ao = ownContactAO(opaqueDepth, uint2(in.position.xy), z, hit, deck);
 			// The input already includes Minecraft's vertex AO and block lighting.

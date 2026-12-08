@@ -1271,7 +1271,7 @@ int mco_post_composite(Own *w, Enc *enc, id<MTLTexture> target, id<MTLTexture> d
 		|| target.pixelFormat != post->format) return 0;
 	bool gradeOnly = (flags & 128) != 0;
 	bool clouds = (flags & 2) && post->compositeClouds;
-	bool atmosphere = (flags & 4) && post->compositeFog;
+	bool atmosphere = (flags & (4 | 256)) && post->compositeFog;
 	bool useDepth = (clouds || atmosphere) && cloudFrame && depth && depth.pixelFormat == MTLPixelFormatDepth32Float
 		&& depth.textureType == MTLTextureType2D && depth.storageMode != MTLStorageModeMemoryless
 		&& (depth.usage & MTLTextureUsageShaderRead) && depth.width == target.width && depth.height == target.height;

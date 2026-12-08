@@ -42,6 +42,8 @@ Shadows, post-processing, clouds, bloom, foliage waving, and wetness default to 
 
 Version `.3` adds backlit foliage subsurface scattering (SSS) and tighter depth-only ambient occlusion (SSAO) for torch-lit interiors. The live **Glowing Ores & Sculk** toggle in **Ferrivoxel Shaders…** uses `mcopt.own.glowingOres`. It defaults to `false` on Fast and `true` on Balanced and Ultra. Only mineral flecks, selected crystal pixels, and sculk details emit light.
 
+Cold Overworld nights gain 360° aurora curtains that sweep overhead, ease across biome borders, and stay visible in regular snowfall. Daytime underwater sunbeams are anchored in 3D world space and stop at scene depth. They share the `mcopt.own.godrays` toggle with surface sunbeams.
+
 The Balanced shader was verified on M3 at 120 Hz VSync and 1600×1000. Peak shader texture allocation was **17.30 MiB** (18,137,088 bytes) enabled and **0 B** disabled. [Capture setup](START-HERE.md#native-metal-shader)
 
 ## Credits and license
